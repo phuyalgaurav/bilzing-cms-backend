@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: db
+    volumes:
+      - db_data:/var/lib/postgresql
+
+  redis:
+    image: redis:latest
+
+  web:
+    container_name: boilerplate_web
+    build:
+      context: .
+      dockerfile: compose/Dockerfile
+    entrypoint: ["compose/local/entrypoint.sh"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+    env_file:
+      - env/.env.local
+    depends_on:
+      - db
+
+  celery:
+    build:
+      context: .
+      dockerfile: compose/Dockerfile
+    profiles: ["celery"]
+    command: ["compose/local/celery_start.sh"]
+    volumes:
+      - .:/app
+    env_file:
+      - env/.env.local
+    depends_on:
+      - redis
+
+volumes:
+  db_data:
+    driver: local
+
+
+  

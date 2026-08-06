@@ -1,0 +1,28 @@
+name: Create PR to Staging
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README*'
+      - '**.md'
+jobs:
+  create-pr:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v2
+
+      - name: Create PR from main to staging
+        uses: repo-sync/pull-request@v2
+        with:
+          source_branch: main
+          destination_branch: staging
+          pr_title: "Merge main into staging"
+          pr_body: "Automated PR to update staging from main"
+          pr_reviewer: "phuyalgaurav"
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      

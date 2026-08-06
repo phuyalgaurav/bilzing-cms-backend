@@ -1,0 +1,89 @@
+name: Template Initialization
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  template-init:
+    runs-on: ubuntu-latest
+    if: github.repository != 'PhuyalGaurav/drf-django-docker-boilerplate'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get Repository Name
+        id: repo_name
+        run: |
+          echo "REPO_NAME=$(echo '${{ github.repository }}' | awk -F '/' '{print $2}')" >> $GITHUB_ENV
+
+      - name: Update Project Files
+        shell: python
+        run: |
+          import os
+          
+          repo_name = os.environ['REPO_NAME']
+          print(f"Initializing for repo: {repo_name}")
+
+          # 1. Update pyproject.toml
+          if os.path.exists('pyproject.toml'):
+              with open('pyproject.toml', 'r') as f:
+                  content = f.read()
+              content = content.replace('name = "DRF-boilerplate"', f'name = "{repo_name}"')
+              with open('pyproject.toml', 'w') as f:
+                  f.write(content)
+              print("Updated pyproject.toml")
+
+          # 2. Update README.md
+          if os.path.exists('README.md'):
+              with open('README.md', 'r') as f:
+                  lines = f.readlines()
+              
+              new_lines = []
+              skip = False
+              for line in lines:
+                  # Update title
+                  if "DRF BOILERPLATE" in line:
+                      line = line.replace("DRF BOILERPLATE", repo_name)
+                  
+                  # Start skipping at the Todo section
+                  if "# Todo after creating a new project." in line:
+                      skip = True
+                  
+                  # Stop skipping at the next section
+                  if skip and line.startswith("# Keep in mind"):
+                      skip = False
+                  
+                  if not skip:
+                      new_lines.append(line)
+              
+              with open('README.md', 'w') as f:
+                  f.writelines(new_lines)
+              print("Updated README.md")
+
+          # 3. Update local.yml
+          if os.path.exists('local.yml'):
+              with open('local.yml', 'r') as f:
+                  content = f.read()
+              content = content.replace('boilerplate_web', f'{repo_name}_web')
+              with open('local.yml', 'w') as f:
+                  f.write(content)
+              print("Updated local.yml")
+
+      - name: Remove Template Init Workflow
+        run: rm .github/workflows/template-init.yml
+
+      - name: Commit and Push Changes
+        run: |
+          git config user.name "GitHub Action"
+          git config user.email "action@github.com"
+          git add .
+          git commit -m "Initialize project: ${{ env.REPO_NAME }}"
+          git push

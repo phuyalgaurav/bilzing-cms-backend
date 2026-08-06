@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres
+    environment:
+      POSTGRES_USER: test_user
+      POSTGRES_PASSWORD: test_password
+      POSTGRES_DB: test_db
+    volumes:
+      - test_db_data:/var/lib/postgresql/data
+
+  web:
+    build:
+      context: .
+      dockerfile: compose/Dockerfile
+    entrypoint: ["compose/test/entrypoint.sh"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+    env_file:
+      - env/.env.test
+    depends_on:
+      - db
+
+volumes:
+  test_db_data:
+    driver: local
+
+
+  
