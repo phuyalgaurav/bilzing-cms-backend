@@ -12,7 +12,7 @@ services:
     image: redis:latest
 
   web:
-    container_name: boilerplate_web
+    container_name: bilzing-cms-backend_web
     build:
       context: .
       dockerfile: compose/Dockerfile

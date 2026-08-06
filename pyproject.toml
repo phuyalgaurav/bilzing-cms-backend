@@ -1,5 +1,5 @@
 [project]
-name = "DRF-boilerplate"
+name = "bilzing-cms-backend"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
