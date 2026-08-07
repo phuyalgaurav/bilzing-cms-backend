@@ -99,7 +99,7 @@ services:
       - "443:443"
     volumes:
       - ./compose/production/nginx/nginx.conf:/etc/nginx/templates/nginx.conf.template:ro
-      - ./certs:/etc/nginx/certs:ro
+      - /etc/nginx/certs:/etc/nginx/certs:ro
       - static_data:/app/src/static_collected:ro
     depends_on:
       web:
