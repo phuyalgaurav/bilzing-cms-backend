@@ -1,9 +1,9 @@
-from django.shortcuts import render
-from rest_framework import viewsets, filters
-from rest_framework.permissions import IsAuthenticated, AllowAny
-from django_filters.rest_framework import DjangoFilterBackend
 from django.http import HttpResponse
 from django.views.decorators.cache import never_cache
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework import filters, viewsets
+from rest_framework.permissions import AllowAny, IsAuthenticated
+
 from .models import Config
 from .tasks import test_celery
 
@@ -13,6 +13,11 @@ def ping_view(request):
     """Ping the server"""
     pong_count = Config.objects.all().count()
     return HttpResponse(f"pong {pong_count}")
+
+
+@never_cache
+def health_view(request):
+    return HttpResponse("ok", content_type="text/plain")
 
 
 @never_cache

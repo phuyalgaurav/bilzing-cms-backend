@@ -11,3 +11,11 @@ wheels/
 venv/
 # Others
 .coverage
+.env
+env/.env.prod
+src/default.sqlite3
+src/tenants/
+src/media/
+certs/
+.admin-deployments/
+*.DS_Store

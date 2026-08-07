@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "boto3>=1.40.0",
     "celery>=5.5.3",
     "dj-database-url>=3.0.1",
     "django>=5.2.5",
@@ -15,10 +16,14 @@ dependencies = [
     "django-filter>=25.1",
     "django-json-widget>=2.0.3",
     "django-redis>=6.0.0",
+    "django-storages[s3]>=1.14.6",
     "djangorestframework>=3.16.1",
     "djangorestframework-simplejwt>=5.5.1",
     "drf-yasg>=1.21.10",
+    "gunicorn>=23.0.0",
+    "pillow>=11.3.0",
     "psycopg2-binary>=2.9.10",
+    "requests>=2.32.4",
     "shortuuid>=1.0.13",
 ]
 

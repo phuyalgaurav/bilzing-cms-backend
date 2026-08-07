@@ -1,5 +1,6 @@
 FROM python:3.13-slim AS builder
-ENV UV_LINK_MODE=copy UV_SYSTEM_PYTHON=1
+ENV UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/venv
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl build-essential \
@@ -13,7 +14,7 @@ RUN --mount=type=cache,target=/root/.cache uv sync --locked --no-install-project
 COPY . .
 RUN --mount=type=cache,target=/root/.cache uv sync --locked --group local --group test
 
-FROM python:3.13-slim AS runtime
+FROM python:3.13-slim AS runtime-base
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     VIRTUAL_ENV="/venv" \
@@ -21,10 +22,20 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY --from=builder /root/.local/bin/uv /usr/local/bin/uv
-COPY --from=builder /app/.venv /venv
+COPY --from=builder /venv /venv
 COPY --from=builder /app /app
-RUN chmod +x /app/compose/local/celery_start.sh
-RUN chmod +x /app/compose/local/entrypoint.sh
+RUN chmod +x \
+        /app/compose/local/celery_start.sh \
+        /app/compose/local/entrypoint.sh \
+        /app/compose/production/entrypoint.sh \
+    && /venv/bin/celery --version \
+    && /venv/bin/gunicorn --version
 
+FROM runtime-base AS local-admin-runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nodejs npm \
+    && rm -rf /var/lib/apt/lists/* \
+    && node --version \
+    && npm --version
 
-
+FROM runtime-base AS runtime

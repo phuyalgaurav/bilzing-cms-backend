@@ -1,36 +1,97 @@
-# DRF Django Docker Boilerplate
+# Bilzing multi-tenant headless CMS
 
-Welcome to this industrial-grade, fully containerized Django Rest Framework (DRF) boilerplate template. This template is designed for building highly performant, secure, and modern Django backend applications.
+Production-oriented Django/DRF CMS with PostgreSQL for the global control plane and one isolated SQLite database per tenant. Feature apps inherit shared models and utilities from `apps.base`; global tenant management and tenant-scoped CMS content remain separate Django apps and database engines.
 
----
+## Architecture
 
-## 📖 Table of Documentation
+```text
+bilzing-cms-backend/
+├── .env.example                         # production-only variables
+├── env/
+│   ├── .env.local.example               # local development variables
+│   └── .env.test.example                # isolated test variables
+├── prod.yml                             # PostgreSQL, web, Nginx, Redis, worker + beat
+├── compose/
+│   ├── Dockerfile
+│   └── production/
+│       ├── entrypoint.sh                # global + tenant migrations, static files
+│       └── nginx/nginx.conf             # wildcard/custom domains, TLS, throttling
+└── src/
+    ├── config/
+    │   ├── celery.py
+    │   ├── urls.py
+    │   └── settings/base.py             # PostgreSQL, tenant SQLite and integrations
+    └── apps/
+        ├── base/                         # shared abstract models and API helpers
+        ├── users/                        # global authentication users
+        ├── tenants/                      # global tenant control plane
+        │   ├── models.py                 # TenantSite and DeploymentLog
+        │   ├── context.py                # ContextVar tenant context
+        │   ├── databases.py              # safe lazy SQLite alias registration
+        │   ├── middleware.py             # header/domain/subdomain discovery
+        │   ├── router.py                 # global versus CMS app isolation
+        │   ├── signals.py                # enqueue provisioning after commit
+        │   ├── tasks.py                  # migration, WAL, seed, deploy, invite
+        │   ├── services/                 # local/Vercel admin deploy + Brevo email
+        │   └── management/commands/
+        │       └── migrate_tenants.py
+        └── cms/                          # tenant database application
+            ├── models.py                 # dedicated content, module records, RBAC
+            ├── module_api.py             # all module/public capability contracts
+            ├── serializers.py
+            ├── permissions.py
+            ├── views.py
+            ├── urls.py
+            └── storage.py                # tenant-prefixed Cloudflare R2 storage
+```
 
-To help you get started quickly and understand the design and integration choices, we have compiled comprehensive documentation in the `/docs` folder:
+The global PostgreSQL database contains `TenantSite`, `DeploymentLog`, global users, sessions, Celery Beat state, and Django control-plane tables. Each `tenants/<tenant_key>.sqlite3` contains the dedicated `Page`, `Post`, `Navigation`, and `MediaBlock` tables, generic `ModuleRecord` content, and tenant-local `TenantRole` and `TenantMember` tables. Tenant keys are validated before being used in filesystem paths.
 
-1. **[Getting Started & Initial Setup](docs/getting_started.md)**  
-   *How to instantiate a new application using the **"Use this template"** button, verify automated name initializations, setup local `.env` files, run docker services, and register your administrator account.*
-2. **[Architecture & Coding Choices](docs/architecture.md)**  
-   *An in-depth explanation of our dependency manager (`uv`), multi-stage Docker builds, database abstractions (e.g., ShortUUID primary keys instead of guessable integers, auditing mixins), security tools, and custom API layers.*
-3. **[Usage Guide](docs/usage.md)**  
-   *How to manage database migrations, run Celery background workers and DB-driven periodic tasks, execute unit tests with code coverage metrics, and navigate the branching policy.*
-4. **[Nginx Reverse Proxy Integration Plan](docs/nginx_reverse_proxy.md)**  
-   *A complete DevOps-engineered plan for routing production traffic using **Cloudflare** for edge SSL, native **Host-Level Nginx** on your VPS for virtual host routing, and our internal containerized **Nginx** (mapped on host port `8082`) for static asset serving.*
+## Production start
 
----
+1. Copy `.env.example` to `.env` and replace every placeholder.
+2. Put the full certificate chain and private key at the paths configured by `TLS_CERTIFICATE_PATH` and `TLS_PRIVATE_KEY_PATH`. The certificate must cover the platform wildcard and every custom domain routed by this Nginx instance.
+3. Run `docker compose -f prod.yml up --build -d`.
+4. Create a global superuser with `docker compose -f prod.yml exec web python manage.py createsuperuser`.
+5. Add a `TenantSite` in the control-plane admin. Enable **Provision admin frontend** to create a tenant-configured Vercel deployment from the one canonical admin repository. Celery also creates and migrates the tenant database, enables WAL and a 20-second busy timeout, seeds all roles plus the initial Super Admin membership, sends the invitation, and records the outcome in `DeploymentLog`.
 
-## 🛡️ Solved Limitations
+The web startup applies global PostgreSQL migrations and runs `migrate_tenants`. PostgreSQL data and tenant SQLite files use separate persistent Docker volumes.
 
-*   **Django Debug Toolbar & Celery Workers:** Previously, using Celery workers inside Docker meant manually toggling `CELERY_PROCESS_ACTIVE` because the Django Debug Toolbar (DDT) would fail or conflict. **We have decoupled DDT from Celery.** They now run simultaneously and flawlessly in your local environment.
-*   **Decoupled SSL Management:** Certbot and SSL certificates are no longer baked directly into the container stack, which simplifies multi-app VPS setups. Instead, SSL/TLS is handled at the network edge by Cloudflare, allowing your containers to remain lightweight and fully portable on host port `8082`.
+## API
 
----
+Consumer applications should start with the [user frontend integration guide](docs/user_frontend_integration.md), which covers backend structure, module discovery, every public resource, frontend-specific query plans, Next.js examples, caching, and security. See [the complete endpoint reference](docs/api_endpoints.md) for tenant-admin, public-frontend, and control-plane routes. The one canonical admin application must follow the [admin frontend specification](docs/admin_frontend_template.md).
 
-## 🗺️ Git Workflow & Branches
+Tenant resolution accepts `X-Tenant-Key`, an exact `TenantSite.domain`, or `<tenant_key>.<CMS_BASE_DOMAIN>`.
 
-This repository enforces a structured, automated deployment pipeline:
-- **`main`**: Development branch. Direct pushes are allowed here. Pushing to `main` triggers continuous testing and automatically creates an automated Pull Request to the `staging` branch.
-- **`staging`**: Staging environment branch.
-- **`prod`**: Production environment branch. Merging `staging` into `prod` triggers the live production deployment.
+```text
+POST /api/v1/auth/token/
+POST /api/v1/auth/token/refresh/
+POST /api/v1/auth/invitations/accept/
+GET /api/v1/tenant-config/
+GET /api/v1/public/modules/
+GET /api/v1/public/modules/{module}/{resource}/
+POST /api/v1/public/modules/{module}/{resource}/
+GET|POST /api/v1/pages/
+GET|POST /api/v1/posts/
+GET|POST /api/v1/navigations/
+GET|POST /api/v1/media/
+```
 
-*Last reviewed and updated: May 2026*
+Anonymous reads are limited to published content where a resource has publication state. Viewer tokens are read-only, Editors can create/update, and only Super Admins can delete. JWTs carry both `tenant_key` and `role`; a token for one tenant is rejected on another tenant request.
+
+Run all pending tenant migrations with:
+
+```bash
+python src/manage.py migrate_tenants
+python src/manage.py migrate_tenants --tenant acme
+```
+
+Run the isolation/API tests with:
+
+```bash
+DJANGO_SETTINGS_MODULE=config.settings.test uv run python src/manage.py test apps.cms.tests apps.tenants.tests
+```
+
+## Operational limits
+
+SQLite-per-tenant gives strong file-level isolation and simple backups, but each tenant still has a single-writer database. Nginx rate limits bursts and SQLite uses WAL plus a busy timeout; workloads requiring sustained concurrent writes should move that tenant to a server database. Tenant database files must live on a local persistent volume, not NFS or an ephemeral container layer.

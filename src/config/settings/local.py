@@ -1,3 +1,5 @@
+# ruff: noqa: F403, F405
+
 import socket
 
 from .base import *
@@ -24,3 +26,18 @@ try:
     INTERNAL_IPS += [ip[:-1] + "1" for ip in ips]
 except Exception:
     pass
+
+# Local development remains functional without configured R2 credentials.
+if not AWS_STORAGE_BUCKET_NAME:
+    STORAGES["default"] = {"BACKEND": "django.core.files.storage.FileSystemStorage"}
+MEDIA_ROOT = BASE_DIR / "media"
+
+CORS_ALLOW_ALL_ORIGINS = True
+SESSION_COOKIE_SECURE = False
+CSRF_COOKIE_SECURE = False
+ADMIN_PANEL_DEPLOYMENT_MODE = "local"
+
+# Keep local startup self-contained. Supplying Brevo SMTP credentials switches
+# this back to the SMTP backend inherited from base settings.
+if not EMAIL_HOST_USER or not EMAIL_HOST_PASSWORD:
+    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"

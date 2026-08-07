@@ -1,3 +1,7 @@
 from django.test import TestCase
 
-# TODO: Make tests for the base things and base test cases
+
+class BaseAppTests(TestCase):
+    """Shared base abstractions are exercised through consuming apps."""
+
+    pass

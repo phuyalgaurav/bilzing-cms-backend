@@ -1,0 +1,276 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from django.core import mail
+from django.test import SimpleTestCase, TestCase, override_settings
+
+from .admin import TenantSiteAdminForm
+from .modules import BASE_MODULES, configuration_payload, resolve_modules
+from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
+
+
+class ModuleConfigurationTests(TestCase):
+    def test_preset_is_customizable_but_base_modules_are_mandatory(self):
+        selection = resolve_modules("hotel", ["booking", "reviews"])
+
+        self.assertEqual(
+            selection.enabled_modules,
+            (*BASE_MODULES, "booking", "reviews"),
+        )
+
+    def test_configuration_payload_references_known_modules(self):
+        payload = configuration_payload()
+        known = set(payload["module_catalog"])
+
+        for preset in payload["presets"].values():
+            self.assertLessEqual(set(preset["modules"]), known)
+
+    def test_django_admin_form_saves_only_checked_and_base_modules(self):
+        form = TenantSiteAdminForm(
+            data={
+                "name": "New Restaurant",
+                "tenant_key": "new-restaurant",
+                "domain": "restaurant.example",
+                "admin_email": "owner@example.com",
+                "module_preset": "restaurant",
+                "enabled_modules": ["orders", "menu_management"],
+                "admin_theme": "{}",
+            }
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(
+            form.cleaned_data["enabled_modules"],
+            [*BASE_MODULES, "orders", "menu_management"],
+        )
+        presets = json.loads(
+            form.fields["module_preset"].widget.attrs["data-module-presets"]
+        )
+        self.assertIn("orders", presets["restaurant"])
+        self.assertIn("tenants/admin/tenant_modules.js", str(form.media))
+        self.assertEqual(form.cleaned_data["admin_theme"], DEFAULT_ADMIN_THEME)
+
+    def test_admin_theme_is_prefilled_and_preserves_custom_values(self):
+        form = TenantSiteAdminForm()
+        self.assertEqual(form.initial["admin_theme"], DEFAULT_ADMIN_THEME)
+
+        tenant_theme = default_admin_theme()
+        tenant_theme["primary_color"] = "#d4ff00"
+        form = TenantSiteAdminForm(
+            data={
+                "name": "Custom Theme",
+                "tenant_key": "custom-theme",
+                "domain": "theme.example",
+                "admin_email": "owner@example.com",
+                "module_preset": "general_business",
+                "enabled_modules": [],
+                "admin_theme": json.dumps(tenant_theme),
+            }
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data["admin_theme"]["primary_color"], "#d4ff00")
+        self.assertIn("login_background_url", form.cleaned_data["admin_theme"])
+
+    def test_admin_theme_rejects_unknown_layout_choices(self):
+        theme = default_admin_theme()
+        theme["sidebar_position"] = "top"
+        form = TenantSiteAdminForm(
+            data={
+                "name": "Invalid Theme",
+                "tenant_key": "invalid-theme",
+                "domain": "invalid.example",
+                "admin_email": "owner@example.com",
+                "module_preset": "general_business",
+                "enabled_modules": [],
+                "admin_theme": json.dumps(theme),
+            }
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn("sidebar_position must be left or right", str(form.errors))
+
+
+@override_settings(
+    VERCEL_TOKEN="token",
+    VERCEL_TEAM_ID="team_1",
+    VERCEL_PROJECT_PREFIX="cms",
+    ADMIN_PANEL_REPOSITORY="123456789",
+)
+class VercelServiceTests(SimpleTestCase):
+    @patch("apps.tenants.services.vercel.requests.post")
+    @patch("apps.tenants.services.vercel.requests.get")
+    def test_creates_project_upserts_environment_then_deploys(self, get, post):
+        from .services.vercel import deploy_tenant_admin_to_vercel
+
+        missing = Mock(status_code=404)
+        project = Mock(status_code=200)
+        project.json.return_value = {"id": "prj_tenant"}
+        environment = Mock(status_code=200)
+        deployment = Mock(status_code=200)
+        deployment.json.return_value = {
+            "id": "dpl_1",
+            "url": "cms-acme.vercel.app",
+        }
+        get.return_value = missing
+        post.side_effect = [project, environment, deployment]
+
+        result = deploy_tenant_admin_to_vercel(
+            "acme",
+            "https://api.example.com",
+            {"brand_name": "Acme", "primary_color": "#123456"},
+            "retail",
+            [*BASE_MODULES, "product_catalog", "orders"],
+        )
+
+        self.assertEqual(result["url"], "https://cms-acme.vercel.app")
+        env_call = post.call_args_list[1]
+        self.assertEqual(env_call.kwargs["params"]["upsert"], "true")
+        self.assertEqual(
+            {item["key"] for item in env_call.kwargs["json"]},
+            {
+                "NEXT_PUBLIC_TENANT_KEY",
+                "NEXT_PUBLIC_API_URL",
+                "NEXT_PUBLIC_ADMIN_THEME",
+                "NEXT_PUBLIC_MODULE_PRESET",
+                "NEXT_PUBLIC_ENABLED_MODULES",
+            },
+        )
+        environment_values = {
+            item["key"]: item["value"] for item in env_call.kwargs["json"]
+        }
+        self.assertEqual(environment_values["NEXT_PUBLIC_MODULE_PRESET"], "retail")
+        self.assertEqual(
+            json.loads(environment_values["NEXT_PUBLIC_ENABLED_MODULES"]),
+            [*BASE_MODULES, "product_catalog", "orders"],
+        )
+        deployment_call = post.call_args_list[2]
+        self.assertNotIn("env", deployment_call.kwargs["json"])
+        self.assertEqual(deployment_call.kwargs["json"]["project"], "prj_tenant")
+
+
+class LocalAdminServiceTests(SimpleTestCase):
+    @patch("apps.tenants.services.local_admin.time.sleep")
+    @patch("apps.tenants.services.local_admin.subprocess.Popen")
+    @patch("apps.tenants.services.local_admin._install_dependencies")
+    @patch("apps.tenants.services.local_admin._available_port", return_value=3042)
+    def test_copies_one_source_repo_and_starts_configured_instance(
+        self, available_port, install, popen, sleep
+    ):
+        process = Mock(pid=4210)
+        process.poll.return_value = None
+        popen.return_value = process
+
+        with TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "canonical-admin"
+            deployments = root / "deployments"
+            source.mkdir()
+            (source / "package.json").write_text("{}", encoding="utf-8")
+            (source / "app.tsx").write_text("export default {};", encoding="utf-8")
+            (source / ".git").mkdir()
+
+            with override_settings(
+                ADMIN_PANEL_TEMPLATE_DIR=str(source),
+                ADMIN_PANEL_DEPLOYMENTS_DIR=str(deployments),
+                ADMIN_PANEL_LOCAL_HOST="localhost",
+                ADMIN_PANEL_LOCAL_DEV_COMMAND=(
+                    "npm run dev -- --hostname 0.0.0.0 --port {port}"
+                ),
+            ):
+                from .services.local_admin import deploy_tenant_admin_locally
+
+                result = deploy_tenant_admin_locally(
+                    "acme",
+                    "http://localhost:8000",
+                    {"brand_name": "Acme"},
+                    "portfolio",
+                    [*BASE_MODULES, "gallery"],
+                )
+
+            workspace = deployments / "acme"
+            self.assertEqual(result["url"], "http://localhost:3042")
+            self.assertTrue((workspace / "app.tsx").is_file())
+            self.assertFalse((workspace / ".git").exists())
+            config = json.loads(
+                (workspace / "tenant-admin-config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(config["theme"]["brand_name"], "Acme")
+            self.assertEqual(config["module_preset"], "portfolio")
+            self.assertEqual(config["enabled_modules"], [*BASE_MODULES, "gallery"])
+            environment = (workspace / ".env.local").read_text(encoding="utf-8")
+            self.assertIn("NEXT_PUBLIC_MODULE_PRESET=portfolio", environment)
+            install.assert_called_once_with(workspace.resolve())
+            popen.assert_called_once()
+
+    @patch("apps.tenants.services.local_admin._start_admin_process")
+    @patch("apps.tenants.services.local_admin.socket.socket")
+    def test_restores_saved_admin_on_its_existing_port(self, socket_factory, start):
+        socket_factory.return_value.__enter__.return_value.connect_ex.return_value = 1
+
+        with TemporaryDirectory() as temporary_directory:
+            deployments = Path(temporary_directory)
+            workspace = deployments / "acme"
+            workspace.mkdir()
+            (workspace / "package.json").write_text("{}", encoding="utf-8")
+            (workspace / ".env.local").write_text(
+                "NEXT_PUBLIC_TENANT_KEY=acme\n", encoding="utf-8"
+            )
+
+            with override_settings(
+                ADMIN_PANEL_DEPLOYMENTS_DIR=str(deployments),
+                ADMIN_PANEL_LOCAL_PORT_START=3000,
+                ADMIN_PANEL_LOCAL_PORT_COUNT=100,
+            ):
+                from .services.local_admin import restore_tenant_admin_locally
+
+                result = restore_tenant_admin_locally(
+                    "acme", "http://localhost:3042"
+                )
+
+        self.assertEqual(
+            result, {"url": "http://localhost:3042", "started": True}
+        )
+        start.assert_called_once_with(workspace.resolve(), 3042)
+
+
+@override_settings(
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    DEFAULT_FROM_EMAIL="Bilzing CMS <cms@example.com>",
+)
+class BrevoEmailServiceTests(SimpleTestCase):
+    def test_invitation_has_plain_text_and_html_bodies(self):
+        from .services.brevo_email import send_admin_invitation
+
+        result = send_admin_invitation(
+            "admin@example.com",
+            "Acme & Sons",
+            "https://admin.example.com/invite?token=signed-token",
+        )
+
+        self.assertEqual(result, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        message = mail.outbox[0]
+        self.assertEqual(message.to, ["admin@example.com"])
+        self.assertEqual(message.from_email, "Bilzing CMS <cms@example.com>")
+        self.assertIn("Acme & Sons", message.subject)
+        self.assertIn("Accept your invitation", message.body)
+        self.assertEqual(message.alternatives[0].mimetype, "text/html")
+        self.assertIn("Acme &amp; Sons", message.alternatives[0].content)
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
+        EMAIL_HOST_USER="",
+        EMAIL_HOST_PASSWORD="",
+    )
+    def test_smtp_delivery_requires_brevo_credentials(self):
+        from .services.brevo_email import (
+            BrevoConfigurationError,
+            send_password_reset,
+        )
+
+        with self.assertRaisesMessage(
+            BrevoConfigurationError,
+            "BREVO_SMTP_USER and BREVO_SMTP_KEY must be configured",
+        ):
+            send_password_reset("admin@example.com", "https://example.com/reset")

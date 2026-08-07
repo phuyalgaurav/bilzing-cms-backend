@@ -1,0 +1,87 @@
+from django.core.validators import RegexValidator
+from django.db import models
+
+from apps.base.models import TimeAuditModel
+
+from .modules import PRESETS, default_enabled_modules, resolve_modules
+from .theme import ADMIN_THEME_HELP_TEXT, default_admin_theme, normalized_admin_theme
+
+tenant_key_validator = RegexValidator(
+    regex=r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+    message="Use 3-63 lowercase letters, numbers, or internal hyphens.",
+)
+
+
+class TenantSite(TimeAuditModel):
+    """Global control-plane record for one isolated CMS tenant."""
+
+    name = models.CharField(max_length=150)
+    tenant_key = models.CharField(
+        max_length=63, unique=True, validators=[tenant_key_validator]
+    )
+    domain = models.CharField(max_length=253, unique=True)
+    admin_email = models.EmailField()
+    module_preset = models.CharField(
+        max_length=50,
+        choices=tuple((key, value["label"]) for key, value in PRESETS.items()),
+        default="general_business",
+    )
+    enabled_modules = models.JSONField(
+        default=default_enabled_modules,
+        blank=True,
+        help_text="Resolved module keys. Required base modules are always restored.",
+    )
+    seed_dummy_data = models.BooleanField(
+        default=True,
+        help_text="Create starter pages, navigation, and preset-aware sample content.",
+    )
+    provision_admin_frontend = models.BooleanField(
+        default=True,
+        help_text=(
+            "Deploy a configured instance of the canonical admin frontend while "
+            "provisioning this tenant."
+        ),
+    )
+    admin_theme = models.JSONField(
+        blank=True,
+        default=default_admin_theme,
+        help_text=ADMIN_THEME_HELP_TEXT,
+    )
+    admin_frontend_url = models.URLField(blank=True)
+    admin_deployment_provider = models.CharField(
+        max_length=20,
+        blank=True,
+        choices=(("local", "Local development"), ("vercel", "Vercel")),
+    )
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def save(self, *args, **kwargs):
+        self.tenant_key = self.tenant_key.lower().strip()
+        self.domain = self.domain.lower().strip().rstrip(".")
+        selection = resolve_modules(self.module_preset, self.enabled_modules)
+        self.enabled_modules = list(selection.enabled_modules)
+        self.admin_theme = normalized_admin_theme(self.admin_theme)
+        super().save(*args, **kwargs)
+
+    def has_module(self, module_key):
+        return module_key in self.enabled_modules
+
+    def __str__(self):
+        return f"{self.name} ({self.tenant_key})"
+
+
+class DeploymentLog(TimeAuditModel):
+    """Global audit trail for provisioning and deployment activity."""
+
+    tenant = models.ForeignKey(
+        TenantSite, on_delete=models.CASCADE, related_name="deployment_logs"
+    )
+    status = models.CharField(max_length=30)
+    message = models.TextField(blank=True)
+    external_id = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]

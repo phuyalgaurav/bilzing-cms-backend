@@ -1,30 +1,24 @@
 services:
-  db:
-    image: postgres
+  test_db:
+    image: postgres:17-alpine
     environment:
-      POSTGRES_USER: test_user
-      POSTGRES_PASSWORD: test_password
-      POSTGRES_DB: test_db
-    volumes:
-      - test_db_data:/var/lib/postgresql/data
+      POSTGRES_DB: bilzing_cms_test
+      POSTGRES_USER: bilzing_cms_test
+      POSTGRES_PASSWORD: test-postgres-password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bilzing_cms_test -d bilzing_cms_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
-  web:
+  test:
     build:
       context: .
       dockerfile: compose/Dockerfile
-    entrypoint: ["compose/test/entrypoint.sh"]
-    ports:
-      - "8000:8000"
-    volumes:
-      - .:/app
-    env_file:
-      - env/.env.test
+    command: ["python", "src/manage.py", "test", "apps.cms.tests", "apps.tenants.tests"]
+    env_file: env/.env.test
+    environment:
+      TENANT_DATABASE_DIR: /tmp/test-tenants
     depends_on:
-      - db
-
-volumes:
-  test_db_data:
-    driver: local
-
-
-  
+      test_db:
+        condition: service_healthy
