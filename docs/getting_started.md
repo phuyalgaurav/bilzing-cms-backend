@@ -43,26 +43,25 @@ docker compose -f prod.yml ps
 
 ### Automatic production deployment
 
-`.github/workflows/ci-deploy.yml` tests every pull request and push to `main`.
-After a successful `main` build, it connects to the VPS and deploys the exact
-commit that passed CI. Configure these GitHub Actions secrets or repository
-variables:
+`.github/workflows/ci-deploy.yml` runs only when commits are pushed to `prod`.
+After a successful build, it connects to the VPS and deploys the exact commit
+that passed CI. Pull requests and pushes to other branches never deploy.
+Configure these GitHub Actions secrets or repository variables:
 
 | Name | Purpose |
 | --- | --- |
 | `DEPLOYMENT_KEY` | Private SSH key accepted by the VPS. `VPS_SSH_PRIVATE_KEY` and `SSH_PRIVATE_KEY` are supported as fallbacks. |
-| `VPS_HOST` | Direct VPS hostname or IP address. Do not use a Cloudflare-proxied hostname for SSH. |
-| `VPS_USER` | SSH user that owns the production checkout and can run Docker Compose. |
+| `VPS_HOST` | Direct VPS hostname or IP address only. Do not include `https://`, a username, or a Cloudflare-proxied hostname. |
+| `VPS_USER` | SSH username only, such as `root`. Do not use `root@host` or `/root`. |
 | `VPS_DEPLOY_PATH` | Absolute path to the backend checkout containing `prod.yml`. |
 | `VPS_PORT` | Optional SSH port; defaults to `22`. |
 | `VPS_KNOWN_HOSTS` | Recommended pinned `known_hosts` entry for the VPS. When absent, the workflow obtains it with `ssh-keyscan`. |
 
 The optional `PRODUCTION_HEALTH_URL` repository variable defaults to
 `https://cms-backend.bilzing.com/health/`. Deployments refuse to overwrite a
-dirty VPS checkout, fast-forward `main` to the tested commit, build before the
+dirty VPS checkout, fast-forward `prod` to the tested commit, build before the
 maintenance window, verify Brevo SMTP authentication and sender acceptance from
 the VPS, restart Compose without deleting volumes, run Django's system check,
-and verify the public health endpoint. The workflow can also be started manually
-from GitHub Actions.
+and verify the public health endpoint.
 
 The PostgreSQL password, R2 bucket, Brevo authenticated sender/domain and SMTP credentials, Vercel token, canonical GitHub repository ID, wildcard DNS, and certificate coverage must be configured before startup. Production creates one Vercel project per tenant from that same repository. Do not commit `.env`, tenant SQLite files, database dumps, or TLS keys.
