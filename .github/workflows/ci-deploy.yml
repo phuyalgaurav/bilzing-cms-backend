@@ -2,7 +2,7 @@ name: Backend CI and production deploy
 
 on:
   push:
-    branches: [prod]
+    branches: [main]
 
 permissions:
   contents: read
@@ -123,11 +123,11 @@ jobs:
             exit 1
           }
 
-          git fetch --prune origin prod
-          if git show-ref --verify --quiet refs/heads/prod; then
-            git switch prod
+          git fetch --prune origin main
+          if git show-ref --verify --quiet refs/heads/main; then
+            git switch main
           else
-            git switch --track -c prod origin/prod
+            git switch --track -c main origin/main
           fi
           git merge --ff-only "$expected_sha"
           test "$(git rev-parse HEAD)" = "$expected_sha"

@@ -43,9 +43,12 @@ docker compose -f prod.yml ps
 
 ### Automatic production deployment
 
-`.github/workflows/ci-deploy.yml` runs only when commits are pushed to `prod`.
-After a successful build, it connects to the VPS and deploys the exact commit
-that passed CI. Pull requests and pushes to other branches never deploy.
+`main` is the protected production branch and `dev` is the development branch.
+Changes must reach `main` through a pull request from `dev`; direct pushes to
+`main` are blocked. `.github/workflows/ci-deploy.yml` runs only after commits
+land on `main`. After a successful build, it connects to the VPS and deploys
+the exact commit that passed CI. Pull requests and pushes to other branches
+never deploy.
 Configure these GitHub Actions secrets or repository variables:
 
 | Name | Purpose |
@@ -59,7 +62,7 @@ Configure these GitHub Actions secrets or repository variables:
 
 The optional `PRODUCTION_HEALTH_URL` repository variable defaults to
 `https://cms-backend.bilzing.com/health/`. Deployments refuse to overwrite a
-dirty VPS checkout, fast-forward `prod` to the tested commit, build before the
+dirty VPS checkout, fast-forward `main` to the tested commit, build before the
 maintenance window, verify Brevo SMTP authentication and sender acceptance from
 the VPS, restart Compose without deleting volumes, run Django's system check,
 and verify the public health endpoint.
