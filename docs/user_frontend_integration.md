@@ -144,8 +144,9 @@ resources. Private-only modules such as patient records are omitted.
     "resources": [
       {
         "key": "services",
-        "admin_endpoint": "/api/v1/admin/modules/service_catalog/services/",
-        "public_endpoint": "/api/v1/public/modules/service_catalog/services/",
+        "canonical_path": "services",
+        "admin_endpoint": "/api/v1/admin/services/",
+        "public_endpoint": "/api/v1/services/",
         "public_read": true,
         "public_create": false
       }
@@ -206,8 +207,8 @@ not store private data in them.
 All other public content follows this path:
 
 ```text
-Collection: /api/v1/public/modules/{module-key}/{resource-key}/
-Detail:     /api/v1/public/modules/{module-key}/{resource-key}/{slug}/
+Collection: /api/v1/{canonical-resource}/
+Detail:     /api/v1/{canonical-resource}/{slug}/
 ```
 
 Only records with both `status=published` and `visibility=public` are returned.
@@ -249,7 +250,7 @@ for inquiries, bookings, applications, orders, registrations, reviews, leads,
 and similar intake flows.
 
 ```http
-POST /api/v1/public/modules/contact_management/inquiries/
+POST /api/v1/inquiries/
 Content-Type: application/json
 X-Tenant-Key: acme
 
@@ -501,7 +502,7 @@ async function getPublicResource(path: string) {
 }
 
 const services = await getPublicResource(
-  "/api/v1/public/modules/service_catalog/services/?ordering=sort_order",
+  "/api/v1/services/?ordering=sort_order",
 );
 ```
 
@@ -592,7 +593,7 @@ type ServiceData = {
 export default async function ServicesPage() {
   const response = await cmsFetch<
     Array<ModuleRecord<ServiceData>> | { results: Array<ModuleRecord<ServiceData>> }
-  >("/api/v1/public/modules/service_catalog/services/?ordering=sort_order", {
+  >("/api/v1/services/?ordering=sort_order", {
     next: { revalidate: 300, tags: ["cms-services"] },
   });
   const services = normalizeCollection(response);
@@ -616,10 +617,10 @@ Use `Promise.all` for independent layout data:
 ```ts
 const [navigation, profile, socialLinks] = await Promise.all([
   cmsFetch("/api/v1/navigations/main/", { next: { revalidate: 300 } }),
-  cmsFetch("/api/v1/public/modules/settings/business-profile/", {
+  cmsFetch("/api/v1/business-profile/", {
     next: { revalidate: 300 },
   }),
-  cmsFetch("/api/v1/public/modules/settings/social-links/", {
+  cmsFetch("/api/v1/social-links/", {
     next: { revalidate: 300 },
   }),
 ]);
@@ -673,7 +674,7 @@ export async function submitContact(formData: FormData) {
     return { ok: false, message: "Complete all required fields." };
   }
 
-  await cmsFetch("/api/v1/public/modules/contact_management/inquiries/", {
+  await cmsFetch("/api/v1/inquiries/", {
     method: "POST",
     body: JSON.stringify({
       title: "Website contact form",
@@ -703,7 +704,7 @@ import { cmsFetch } from "@/lib/cms";
 export async function POST(request: Request) {
   const body = await request.json();
   const submission = await cmsFetch(
-    "/api/v1/public/modules/contact_management/inquiries/",
+    "/api/v1/inquiries/",
     { method: "POST", body: JSON.stringify(body), cache: "no-store" },
   );
   return Response.json(submission, { status: 201 });
@@ -760,7 +761,7 @@ resource is empty. Navigation and the main page can be treated as critical.
 
 ## 12. Security and privacy checklist
 
-- Use only `/api/v1/public/modules/...` and the four dedicated public content
+- Use only the canonical `/api/v1/{resource}/` endpoints and the four dedicated public content
   endpoints from a customer-facing site.
 - Never include `/api/v1/admin/...`, access tokens, refresh tokens, SMTP keys,
   R2 credentials, or payment secrets in browser code.

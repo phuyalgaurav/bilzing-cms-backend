@@ -5,10 +5,8 @@ from .context import reset_current_tenant_key, set_current_tenant_key
 from .databases import register_tenant_database
 from .models import TenantSite
 
-PUBLIC_API_PREFIXES = (
-    "/api/v1/auth/invitations/accept/",
-    "/api/v1/tenant-config/",
-)
+PUBLIC_API_PREFIXES = ("/api/v1/auth/invitations/accept/",)
+ADMIN_TENANT_SESSION_KEY = "cms_admin_tenant_key"
 
 
 class TenantIdentificationMiddleware:
@@ -47,6 +45,15 @@ class TenantIdentificationMiddleware:
                 .filter(tenant_key=key, is_active=True)
                 .first()
             )
+        admin_prefix = f"/{settings.ADMIN_URL.strip('/')}/"
+        if request.path.startswith(admin_prefix):
+            key = request.session.get(ADMIN_TENANT_SESSION_KEY, "").lower().strip()
+            if key:
+                return (
+                    TenantSite.objects.using("default")
+                    .filter(tenant_key=key, is_active=True)
+                    .first()
+                )
         host = request.get_host().split(":", 1)[0].lower().rstrip(".")
         tenant = (
             TenantSite.objects.using("default")

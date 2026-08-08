@@ -40,8 +40,8 @@ From the Django control-plane admin, you can perform bulk or per-tenant operatio
 
 - **Redeploy**: Triggers a fresh Vercel deployment with current branding/modules.
 - **Delete deployment**: Removes the Vercel project and Cloudflare DNS record. CMS data is preserved.
-- **Resend invitation**: Sends a new signed invitation email to the tenant admin.
-- **Send login link**: Emails a time-limited login link to an existing tenant admin.
+
+The primary tenant owner uses the credentials created in Django Admin. Add employees from the tenant Members screen, which sends their invitation or access email. Forgot-password recovery sends a reset email.
 
 All actions are asynchronous Celery tasks. Status is recorded in `DeploymentLog`.
 

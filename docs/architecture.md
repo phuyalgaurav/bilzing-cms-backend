@@ -10,7 +10,7 @@ The migration router creates every non-CMS table in the default PostgreSQL datab
 
 ## Provisioning sequence
 
-1. A control-plane administrator creates `TenantSite`.
+1. A control-plane administrator creates `TenantSite` and its initial global administrator credentials.
 2. A post-save signal enqueues work only after the global transaction commits.
 3. Celery registers the tenant alias and applies migrations.
 4. SQLite is set to WAL mode with a 20-second busy timeout.
@@ -18,8 +18,8 @@ The migration router creates every non-CMS table in the default PostgreSQL datab
 6. If requested, the deployment adapter creates a configured instance of the one canonical admin frontend: a disposable copy and dev process locally, or an isolated Vercel project in production.
 7. The Vercel adapter attaches the tenant's custom domain to the project and configures Cloudflare DNS automatically (CNAME for subdomains, A record for apex domains).
 8. The admin app loads current non-secret branding from `/api/v1/tenant-config/` so tenant customization does not fork source code.
-9. Brevo SMTP emails a signed, seven-day invitation when an admin frontend was deployed.
-10. The invitation endpoint creates the global login and returns a tenant-bound JWT.
+9. The initial administrator signs in with the credentials created in Django Admin; provisioning sends no email.
+10. Adding a new employee sends a signed, seven-day invitation. Forgot-password requests send a one-hour reset link.
 11. Success or failure is written to `DeploymentLog`.
 
 Global credentials and tenant authorization are deliberately separate. One global user can be represented by a tenant-local `TenantMember` record in multiple isolated databases without copying Django auth tables into every file.
@@ -40,8 +40,8 @@ Tenants can be managed from the Django admin control plane at any time after pro
 
 - **Create/Redeploy**: The "Create admin deployment" button provisions a new Vercel project (or local dev server) when none exists. The "Redeploy" button triggers a fresh deployment with the current branding and module selection.
 - **Delete deployment**: Removes the Vercel project and its Cloudflare DNS record while retaining all CMS data in the tenant's SQLite database.
-- **Resend invitation**: Generates a new signed invitation link and emails it to the tenant admin.
-- **Send login link**: Sends a time-limited login link to an existing tenant admin.
+
+Tenant-owner credentials are managed when the tenant is created. Email is reserved for employee access and forgot-password recovery.
 
 All deployment operations are Celery tasks that write status and error details to `DeploymentLog`. Bulk actions are available from the tenant list view.
 

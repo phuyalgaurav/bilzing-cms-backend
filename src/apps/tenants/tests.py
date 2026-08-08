@@ -4,14 +4,57 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from django.core import mail
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
+
+from apps.users.models import CustomUser
 
 from .admin import TenantSiteAdminForm
+from .models import TenantSite
 from .modules import BASE_MODULES, configuration_payload, resolve_modules
 from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
 
 
 class ModuleConfigurationTests(TestCase):
+    def test_django_admin_creates_tenant_owner_credentials_before_provisioning(self):
+        operator = CustomUser.objects.create_superuser(
+            "operator@example.com", "Operator-password-726!"
+        )
+        self.client.force_login(operator)
+
+        with (
+            patch("apps.tenants.tasks.provision_tenant_task.delay") as provision,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self.client.post(
+                reverse("admin:tenants_tenantsite_add"),
+                {
+                    "name": "Credential Tenant",
+                    "tenant_key": "credential-tenant",
+                    "domain": "credential.example.com",
+                    "admin_email": "owner@credential.example.com",
+                    "admin_password": "A9!River-Cobalt-Quartz-726",
+                    "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
+                    "module_preset": "general_business",
+                    "enabled_modules": ["blog"],
+                    "seed_dummy_data": "on",
+                    "provision_admin_frontend": "on",
+                    "admin_theme": json.dumps(default_admin_theme()),
+                    "is_active": "on",
+                    "_save": "Save",
+                },
+            )
+
+        self.assertEqual(response.status_code, 302)
+        tenant = TenantSite.objects.get(tenant_key="credential-tenant")
+        owner = CustomUser.objects.get(email=tenant.admin_email)
+        self.assertTrue(owner.check_password("A9!River-Cobalt-Quartz-726"))
+        self.assertFalse(owner.is_staff)
+        provision.assert_called_once_with(tenant.pk)
+        self.assertEqual(len(mail.outbox), 0)
+
     def test_preset_is_customizable_but_base_modules_are_mandatory(self):
         selection = resolve_modules("hotel", ["booking", "reviews"])
 
@@ -34,6 +77,8 @@ class ModuleConfigurationTests(TestCase):
                 "tenant_key": "new-restaurant",
                 "domain": "restaurant.example",
                 "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
                 "module_preset": "restaurant",
                 "enabled_modules": ["orders", "menu_management"],
                 "admin_theme": "{}",
@@ -64,6 +109,8 @@ class ModuleConfigurationTests(TestCase):
                 "tenant_key": "custom-theme",
                 "domain": "theme.example",
                 "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
                 "module_preset": "general_business",
                 "enabled_modules": [],
                 "admin_theme": json.dumps(tenant_theme),
@@ -80,6 +127,8 @@ class ModuleConfigurationTests(TestCase):
                 "tenant_key": "branded-cms",
                 "domain": "branded.example",
                 "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
                 "module_preset": "general_business",
                 "enabled_modules": [],
                 "logo_url": "https://cdn.example.com/brand-logo.svg",
@@ -102,6 +151,8 @@ class ModuleConfigurationTests(TestCase):
                 "tenant_key": "invalid-theme",
                 "domain": "invalid.example",
                 "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
                 "module_preset": "general_business",
                 "enabled_modules": [],
                 "admin_theme": json.dumps(theme),
@@ -127,13 +178,14 @@ class VercelServiceTests(SimpleTestCase):
         project = Mock(status_code=200)
         project.json.return_value = {"id": "prj_tenant"}
         environment = Mock(status_code=200)
+        domain = Mock(status_code=201)
         deployment = Mock(status_code=200)
         deployment.json.return_value = {
             "id": "dpl_1",
             "url": "cms-acme.vercel.app",
         }
         get.return_value = missing
-        post.side_effect = [project, environment, deployment]
+        post.side_effect = [project, environment, domain, deployment]
 
         result = deploy_tenant_admin_to_vercel(
             "acme",
@@ -141,6 +193,7 @@ class VercelServiceTests(SimpleTestCase):
             {"brand_name": "Acme", "primary_color": "#123456"},
             "retail",
             [*BASE_MODULES, "product_catalog", "orders"],
+            "acme.example.com",
         )
 
         self.assertEqual(result["url"], "https://cms-acme.vercel.app")
@@ -164,7 +217,9 @@ class VercelServiceTests(SimpleTestCase):
             json.loads(environment_values["NEXT_PUBLIC_ENABLED_MODULES"]),
             [*BASE_MODULES, "product_catalog", "orders"],
         )
-        deployment_call = post.call_args_list[2]
+        domain_call = post.call_args_list[2]
+        self.assertEqual(domain_call.kwargs["json"], {"name": "acme.example.com"})
+        deployment_call = post.call_args_list[3]
         self.assertNotIn("env", deployment_call.kwargs["json"])
         self.assertEqual(deployment_call.kwargs["json"]["project"], "prj_tenant")
 
@@ -203,6 +258,7 @@ class LocalAdminServiceTests(SimpleTestCase):
                 result = deploy_tenant_admin_locally(
                     "acme",
                     "http://localhost:8000",
+                    "http://web:8000",
                     {"brand_name": "Acme"},
                     "portfolio",
                     [*BASE_MODULES, "gallery"],
@@ -220,8 +276,26 @@ class LocalAdminServiceTests(SimpleTestCase):
             self.assertEqual(config["enabled_modules"], [*BASE_MODULES, "gallery"])
             environment = (workspace / ".env.local").read_text(encoding="utf-8")
             self.assertIn("NEXT_PUBLIC_MODULE_PRESET=portfolio", environment)
+            self.assertIn("CMS_API_INTERNAL_URL=http://web:8000", environment)
             install.assert_called_once_with(workspace.resolve())
             popen.assert_called_once()
+
+    @patch("apps.tenants.services.local_admin._stop_admin_process", return_value=True)
+    def test_deletes_local_workspace_after_stopping_process(self, stop):
+        with TemporaryDirectory() as temporary_directory:
+            deployments = Path(temporary_directory)
+            workspace = deployments / "acme"
+            workspace.mkdir()
+            (workspace / "package.json").write_text("{}", encoding="utf-8")
+
+            with override_settings(ADMIN_PANEL_DEPLOYMENTS_DIR=str(deployments)):
+                from .services.local_admin import delete_tenant_admin_locally
+
+                result = delete_tenant_admin_locally("acme")
+
+            self.assertEqual(result, {"status": "deleted", "stopped": True})
+            self.assertFalse(workspace.exists())
+            stop.assert_called_once_with(workspace.resolve())
 
     @patch("apps.tenants.services.local_admin._start_admin_process")
     @patch("apps.tenants.services.local_admin.socket.socket")
@@ -244,13 +318,9 @@ class LocalAdminServiceTests(SimpleTestCase):
             ):
                 from .services.local_admin import restore_tenant_admin_locally
 
-                result = restore_tenant_admin_locally(
-                    "acme", "http://localhost:3042"
-                )
+                result = restore_tenant_admin_locally("acme", "http://localhost:3042")
 
-        self.assertEqual(
-            result, {"url": "http://localhost:3042", "started": True}
-        )
+        self.assertEqual(result, {"url": "http://localhost:3042", "started": True})
         start.assert_called_once_with(workspace.resolve(), 3042)
 
 
@@ -260,9 +330,9 @@ class LocalAdminServiceTests(SimpleTestCase):
 )
 class BrevoEmailServiceTests(SimpleTestCase):
     def test_invitation_has_plain_text_and_html_bodies(self):
-        from .services.brevo_email import send_admin_invitation
+        from .services.brevo_email import send_employee_invitation
 
-        result = send_admin_invitation(
+        result = send_employee_invitation(
             "admin@example.com",
             "Acme & Sons",
             "https://admin.example.com/invite?token=signed-token",
@@ -274,9 +344,68 @@ class BrevoEmailServiceTests(SimpleTestCase):
         self.assertEqual(message.to, ["admin@example.com"])
         self.assertEqual(message.from_email, "Bilzing CMS <cms@example.com>")
         self.assertIn("Acme & Sons", message.subject)
-        self.assertIn("Accept your invitation", message.body)
+        self.assertIn("Accept invitation:", message.body)
+        self.assertIn("expires in 7 days", message.body)
         self.assertEqual(message.alternatives[0].mimetype, "text/html")
         self.assertIn("Acme &amp; Sons", message.alternatives[0].content)
+        self.assertIn("Accept invitation", message.alternatives[0].content)
+
+    def test_password_reset_has_workspace_expiry_and_security_guidance(self):
+        from .services.brevo_email import send_password_reset
+
+        result = send_password_reset(
+            "admin@example.com",
+            "Acme",
+            "https://admin.example.com/reset-password?token=signed-token",
+        )
+
+        self.assertEqual(result, 1)
+        message = mail.outbox[0]
+        self.assertEqual(message.subject, "Reset your password for Acme")
+        self.assertIn("expires in 1 hour", message.body)
+        self.assertIn("did not request", message.body)
+        self.assertIn("Reset password", message.alternatives[0].content)
+
+    def test_action_url_must_be_http_or_https(self):
+        from .services.brevo_email import send_employee_access
+
+        with self.assertRaisesMessage(
+            ValueError, "Email action URLs must use HTTP or HTTPS."
+        ):
+            send_employee_access("admin@example.com", "Acme", "javascript:alert(1)")
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
+        EMAIL_HOST_USER="brevo-user",
+        EMAIL_HOST_PASSWORD="brevo-key",
+        EMAIL_USE_TLS=True,
+        DEFAULT_FROM_EMAIL="Bilzing CMS <cms@bilzing.com>",
+    )
+    @patch("apps.tenants.management.commands.check_brevo_delivery.get_connection")
+    def test_brevo_readiness_check_authenticates_and_validates_sender(
+        self, get_connection
+    ):
+        smtp = Mock()
+        smtp.mail.return_value = (250, b"Sender accepted")
+        connection = get_connection.return_value
+        connection.connection = smtp
+
+        call_command("check_brevo_delivery")
+
+        get_connection.assert_called_once_with(fail_silently=False)
+        connection.open.assert_called_once_with()
+        smtp.mail.assert_called_once_with("cms@bilzing.com")
+        smtp.rset.assert_called_once_with()
+        connection.close.assert_called_once_with()
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend",
+    )
+    def test_brevo_readiness_check_rejects_console_backend(self):
+        with self.assertRaisesMessage(
+            CommandError, "The deployed backend is not configured to use SMTP."
+        ):
+            call_command("check_brevo_delivery")
 
     @override_settings(
         EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
@@ -293,4 +422,6 @@ class BrevoEmailServiceTests(SimpleTestCase):
             BrevoConfigurationError,
             "BREVO_SMTP_USER and BREVO_SMTP_KEY must be configured",
         ):
-            send_password_reset("admin@example.com", "https://example.com/reset")
+            send_password_reset(
+                "admin@example.com", "Acme", "https://example.com/reset"
+            )

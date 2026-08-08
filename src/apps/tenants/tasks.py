@@ -1,4 +1,3 @@
-from django.core import signing
 from django.core.management import call_command
 from django.db import connections
 
@@ -9,7 +8,6 @@ from .context import tenant_context
 from .databases import register_tenant_database
 from .models import DeploymentLog, TenantSite
 from .services.admin_frontend import delete_tenant_admin, deploy_tenant_admin
-from .services.brevo_email import send_admin_invitation, send_login_link, send_tenant_status_alert
 
 ROLE_PERMISSIONS = {
     TenantRole.SUPER_ADMIN: [
@@ -146,16 +144,10 @@ def provision_tenant_task(self, tenant_site_id):
                 "updated_at",
             ],
         )
-        invite_token = signing.dumps(
-            {"tenant": tenant.tenant_key, "email": tenant.admin_email},
-            salt="tenant-admin-invite",
-        )
-        invite_url = f"{deployment['url'].rstrip('/')}/invite?token={invite_token}"
-        send_admin_invitation(tenant.admin_email, tenant.name, invite_url)
         DeploymentLog.objects.using("default").create(
             tenant=tenant,
             status="ready",
-            message="Database, roles, modules, starter content, deployment, and invitation completed",
+            message="Database, roles, modules, starter content, and deployment completed",
             external_id=deployment.get("id", ""),
         )
         return deployment["url"]
@@ -163,12 +155,6 @@ def provision_tenant_task(self, tenant_site_id):
         DeploymentLog.objects.using("default").create(
             tenant=tenant, status="failed", message=str(exc)[:2000]
         )
-        try:
-            send_tenant_status_alert(
-                tenant.admin_email, tenant.name, "Provisioning failed", str(exc)
-            )
-        except Exception:
-            pass
         raise
 
 
@@ -177,7 +163,9 @@ def redeploy_tenant_admin_task(self, tenant_site_id):
     """Redeploy a tenant's admin with its current branding and module selection."""
     tenant = TenantSite.objects.using("default").get(pk=tenant_site_id)
     DeploymentLog.objects.using("default").create(
-        tenant=tenant, status="redeploying", message="Admin frontend redeployment started"
+        tenant=tenant,
+        status="redeploying",
+        message="Admin frontend redeployment started",
     )
     try:
         deployment = deploy_tenant_admin(tenant)
@@ -220,67 +208,19 @@ def delete_tenant_admin_task(self, tenant_site_id):
         tenant.admin_deployment_provider = ""
         tenant.save(
             using="default",
-            update_fields=["admin_frontend_url", "admin_deployment_provider", "updated_at"],
+            update_fields=[
+                "admin_frontend_url",
+                "admin_deployment_provider",
+                "updated_at",
+            ],
         )
         DeploymentLog.objects.using("default").create(
             tenant=tenant, status="deleted", message="Admin frontend deployment deleted"
         )
     except Exception as exc:
         DeploymentLog.objects.using("default").create(
-            tenant=tenant, status="failed", message=f"Admin frontend deletion failed: {str(exc)[:1900]}"
-        )
-        raise
-
-
-@app.task(bind=True, autoretry_for=(OSError,), retry_backoff=True, max_retries=3)
-def resend_invitation_task(self, tenant_site_id):
-    """Resend the admin invitation email for a tenant."""
-    tenant = TenantSite.objects.using("default").get(pk=tenant_site_id)
-    try:
-        if not tenant.admin_frontend_url:
-            raise ValueError("Tenant has no admin frontend deployed")
-        invite_token = signing.dumps(
-            {"tenant": tenant.tenant_key, "email": tenant.admin_email},
-            salt="tenant-admin-invite",
-        )
-        invite_url = f"{tenant.admin_frontend_url.rstrip('/')}/invite?token={invite_token}"
-        send_admin_invitation(tenant.admin_email, tenant.name, invite_url)
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant,
-            status="invitation_sent",
-            message=f"Invitation resent to {tenant.admin_email}",
-        )
-    except Exception as exc:
-        DeploymentLog.objects.using("default").create(
             tenant=tenant,
             status="failed",
-            message=f"Invitation resend failed: {str(exc)[:1900]}",
-        )
-        raise
-
-
-@app.task(bind=True, autoretry_for=(OSError,), retry_backoff=True, max_retries=3)
-def send_login_link_task(self, tenant_site_id):
-    """Send a login link to the tenant admin."""
-    tenant = TenantSite.objects.using("default").get(pk=tenant_site_id)
-    try:
-        if not tenant.admin_frontend_url:
-            raise ValueError("Tenant has no admin frontend deployed")
-        login_token = signing.dumps(
-            {"tenant": tenant.tenant_key, "email": tenant.admin_email},
-            salt="tenant-admin-login",
-        )
-        login_url = f"{tenant.admin_frontend_url.rstrip('/')}/login?token={login_token}"
-        send_login_link(tenant.admin_email, tenant.name, login_url)
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant,
-            status="login_link_sent",
-            message=f"Login link sent to {tenant.admin_email}",
-        )
-    except Exception as exc:
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant,
-            status="failed",
-            message=f"Login link send failed: {str(exc)[:1900]}",
+            message=f"Admin frontend deletion failed: {str(exc)[:1900]}",
         )
         raise

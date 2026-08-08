@@ -31,7 +31,7 @@ bilzing-cms-backend/
         │   ├── middleware.py             # header/domain/subdomain discovery
         │   ├── router.py                 # global versus CMS app isolation
         │   ├── signals.py                # enqueue provisioning after commit
-        │   ├── tasks.py                  # migration, WAL, seed, deploy, invite
+        │   ├── tasks.py                  # migration, WAL, seed, deploy
         │   ├── services/                 # local/Vercel admin deploy, Cloudflare DNS, Brevo email
         │   └── management/commands/
         │       └── migrate_tenants.py
@@ -45,7 +45,7 @@ bilzing-cms-backend/
             └── storage.py                # tenant-prefixed Cloudflare R2 storage
 ```
 
-The global PostgreSQL database contains `TenantSite`, `DeploymentLog`, global users, sessions, Celery Beat state, and Django control-plane tables. Each `tenants/<tenant_key>.sqlite3` contains the dedicated `Page`, `Post`, `Navigation`, and `MediaBlock` tables, generic `ModuleRecord` content, and tenant-local `TenantRole` and `TenantMember` tables. Tenant keys are validated before being used in filesystem paths.
+The global PostgreSQL database contains `TenantSite`, `DeploymentLog`, global users, sessions, Celery Beat state, and Django control-plane tables. Each tenant database contains dedicated `Page`, `Post`, `Navigation`, `MediaBlock`, and concrete tables for every enabled module resource, plus tenant-local `TenantRole` and `TenantMember` tables. Tenant keys are validated before being used in filesystem paths.
 
 ## Production start
 
@@ -53,7 +53,7 @@ The global PostgreSQL database contains `TenantSite`, `DeploymentLog`, global us
 2. Put the full certificate chain and private key at the paths configured by `TLS_CERTIFICATE_PATH` and `TLS_PRIVATE_KEY_PATH`. The certificate must cover the platform wildcard and every custom domain routed by this Nginx instance.
 3. Run `docker compose -f prod.yml up --build -d`.
 4. Create a global superuser with `docker compose -f prod.yml exec web python manage.py createsuperuser`.
-5. Add a `TenantSite` in the control-plane admin. Enable **Provision admin frontend** to create a tenant-configured Vercel deployment from the one canonical admin repository. Celery also creates and migrates the tenant database, enables WAL and a 20-second busy timeout, seeds all roles plus the initial Super Admin membership, configures Cloudflare DNS for the tenant's custom domain, sends the invitation, and records the outcome in `DeploymentLog`.
+5. Add a `TenantSite` in the control-plane admin and set its initial administrator password. Enable **Provision admin frontend** to create a tenant-configured Vercel deployment from the one canonical admin repository. Celery creates and migrates the tenant database, enables WAL and a 20-second busy timeout, seeds all roles plus the initial Super Admin membership, configures Cloudflare DNS for the tenant's custom domain, and records the outcome in `DeploymentLog`. The owner signs in with the credentials created in Django Admin; no initial email is sent.
 
 The web startup applies global PostgreSQL migrations and runs `migrate_tenants`. PostgreSQL data and tenant SQLite files use separate persistent Docker volumes.
 
@@ -67,10 +67,12 @@ Tenant resolution accepts `X-Tenant-Key`, an exact `TenantSite.domain`, or `<ten
 POST /api/v1/auth/token/
 POST /api/v1/auth/token/refresh/
 POST /api/v1/auth/invitations/accept/
+POST /api/v1/auth/password-reset/
+POST /api/v1/auth/password-reset/confirm/
 GET /api/v1/tenant-config/
 GET /api/v1/public/modules/
-GET /api/v1/public/modules/{module}/{resource}/
-POST /api/v1/public/modules/{module}/{resource}/
+GET /api/v1/services/
+POST /api/v1/inquiries/
 GET|POST /api/v1/pages/
 GET|POST /api/v1/posts/
 GET|POST /api/v1/navigations/

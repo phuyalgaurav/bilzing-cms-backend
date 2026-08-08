@@ -1,0 +1,124 @@
+name: Backend CI and production deploy
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bilzing-cms-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Django tests and checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@v4
+
+      - name: Validate Compose files
+        run: |
+          docker compose -f local.yml config -q
+          ENV_FILE=.env.example docker compose --env-file .env.example -f prod.yml config -q
+          docker compose -f test.yml config -q
+
+      - name: Build the test image
+        run: docker compose -f test.yml build
+
+      - name: Run the backend test suite
+        run: docker compose -f test.yml run --rm test
+
+      - name: Check Django configuration and migration drift
+        run: |
+          docker compose -f test.yml run --rm test sh -lc \
+            '/venv/bin/python src/manage.py check && /venv/bin/python src/manage.py makemigrations --check --dry-run'
+
+      - name: Clean up test containers
+        if: always()
+        run: docker compose -f test.yml down -v --remove-orphans
+
+  deploy:
+    name: Deploy production backend
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST || vars.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER || vars.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT || vars.VPS_PORT || '22' }}
+      VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH || vars.VPS_DEPLOY_PATH }}
+      SSH_PRIVATE_KEY: ${{ secrets.DEPLOYMENT_KEY || secrets.VPS_SSH_PRIVATE_KEY || secrets.SSH_PRIVATE_KEY }}
+      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      PRODUCTION_HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL || 'https://cms-backend.bilzing.com/health/' }}
+    steps:
+      - name: Validate deployment configuration
+        run: |
+          test -n "$VPS_HOST" || { echo "VPS_HOST is not configured" >&2; exit 1; }
+          test -n "$VPS_USER" || { echo "VPS_USER is not configured" >&2; exit 1; }
+          test -n "$VPS_DEPLOY_PATH" || { echo "VPS_DEPLOY_PATH is not configured" >&2; exit 1; }
+          test -n "$SSH_PRIVATE_KEY" || { echo "DEPLOYMENT_KEY is not configured" >&2; exit 1; }
+
+      - name: Configure SSH
+        run: |
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/deployment_key"
+          chmod 600 "$HOME/.ssh/deployment_key"
+          if [ -n "$VPS_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          else
+            ssh-keyscan -H -p "$VPS_PORT" "$VPS_HOST" > "$HOME/.ssh/known_hosts"
+          fi
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Deploy the tested commit
+        run: |
+          printf -v remote_command 'bash -s -- %q %q' "$VPS_DEPLOY_PATH" "$GITHUB_SHA"
+          ssh \
+            -i "$HOME/.ssh/deployment_key" \
+            -p "$VPS_PORT" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            "$VPS_USER@$VPS_HOST" \
+            "$remote_command" <<'REMOTE'
+          set -Eeuo pipefail
+          deploy_path=$1
+          expected_sha=$2
+          cd "$deploy_path"
+
+          test -f prod.yml || { echo "prod.yml was not found in $deploy_path" >&2; exit 1; }
+          test -z "$(git status --porcelain)" || {
+            echo "The production checkout has uncommitted changes; refusing to overwrite them." >&2
+            exit 1
+          }
+
+          git fetch --prune origin main
+          git switch main
+          git merge --ff-only "$expected_sha"
+          test "$(git rev-parse HEAD)" = "$expected_sha"
+
+          ./compose/production/deploy.sh
+          REMOTE
+
+      - name: Verify the public API
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl --fail --silent --show-error --max-time 10 "$PRODUCTION_HEALTH_URL"; then
+              exit 0
+            fi
+            echo "Health check attempt $attempt failed; retrying in 5 seconds"
+            sleep 5
+          done
+          echo "Production health check failed: $PRODUCTION_HEALTH_URL" >&2
+          exit 1
+
+      - name: Remove SSH material
+        if: always()
+        run: rm -f "$HOME/.ssh/deployment_key" "$HOME/.ssh/known_hosts"

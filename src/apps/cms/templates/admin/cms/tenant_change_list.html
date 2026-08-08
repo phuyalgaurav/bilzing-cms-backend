@@ -1,0 +1,12 @@
+{% extends "admin/change_list.html" %}
+
+{% block content %}
+  <ul class="messagelist">
+    <li class="success">
+      Managing CMS content for <strong>{{ selected_tenant.name }}</strong>
+      ({{ selected_tenant.tenant_key }}). All changes are isolated to this tenant.
+      <a href="{% url 'admin:tenants_tenantsite_changelist' %}">Switch tenant</a>
+    </li>
+  </ul>
+  {{ block.super }}
+{% endblock %}

@@ -94,8 +94,8 @@ class MediaBlock(TenantModel):
         return self.title or self.file.name
 
 
-class ModuleRecord(TenantModel):
-    """Schema-flexible record for an enabled tenant module resource."""
+class ResourceTenantModel(TenantModel):
+    """Shared publishing lifecycle for concrete optional-module models."""
 
     STATUS_DRAFT = "draft"
     STATUS_PUBLISHED = "published"
@@ -112,37 +112,21 @@ class ModuleRecord(TenantModel):
         (VISIBILITY_PRIVATE, "Private"),
     ]
 
-    module_key = models.CharField(max_length=64, db_index=True)
-    resource_type = models.CharField(max_length=64, db_index=True)
     title = models.CharField(max_length=255, blank=True)
-    slug = models.SlugField(max_length=220)
-    status = models.CharField(
-        max_length=20, choices=STATUS_CHOICES, default=STATUS_DRAFT, db_index=True
-    )
-    visibility = models.CharField(
-        max_length=20,
-        choices=VISIBILITY_CHOICES,
-        default=VISIBILITY_PRIVATE,
-        db_index=True,
-    )
+    slug = models.SlugField(max_length=220, unique=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_DRAFT)
+    visibility = models.CharField(max_length=20, choices=VISIBILITY_CHOICES, default=VISIBILITY_PRIVATE)
     published_at = models.DateTimeField(null=True, blank=True)
     sort_order = models.IntegerField(default=0)
-    data = models.JSONField(default=dict, blank=True)
 
     class Meta:
+        abstract = True
         ordering = ["sort_order", "-created_at"]
-        constraints = [
-            models.UniqueConstraint(
-                fields=("module_key", "resource_type", "slug"),
-                name="cms_unique_module_resource_slug",
-            )
-        ]
-        indexes = [
-            models.Index(
-                fields=("module_key", "resource_type", "status", "visibility"),
-                name="cms_module_public_idx",
-            )
-        ]
 
     def __str__(self):
         return self.title or self.slug
+
+
+# Importing this registry registers each concrete optional-module model with
+# Django's app registry.
+from .resource_models import RESOURCE_MODELS  # noqa: E402,F401

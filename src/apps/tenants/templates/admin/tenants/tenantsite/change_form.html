@@ -4,6 +4,12 @@
   {{ block.super }}
   {% if change and not is_popup %}
     <li>
+      <form method="post" action="{% url 'admin:tenants_tenantsite_manage_cms' original.pk %}">
+        {% csrf_token %}
+        <button type="submit" class="historylink">Manage tenant CMS</button>
+      </form>
+    </li>
+    <li>
       <form method="post" action="{% url 'admin:tenants_tenantsite_redeploy' original.pk %}">
         {% csrf_token %}
         <button type="submit" class="historylink">{% if original.admin_frontend_url %}Redeploy{% else %}Create{% endif %} admin deployment</button>
@@ -14,22 +20,6 @@
         <form method="post" action="{% url 'admin:tenants_tenantsite_delete_deployment' original.pk %}" onsubmit="return confirm('Delete this tenant admin deployment? The CMS data will remain.');">
           {% csrf_token %}
           <button type="submit" class="deletelink">Delete admin deployment</button>
-        </form>
-      </li>
-    {% endif %}
-    {% if original.admin_frontend_url %}
-      <li>
-        <form method="post" action="{% url 'admin:tenants_tenantsite_resend_invitation' original.pk %}">
-          {% csrf_token %}
-          <button type="submit" class="historylink">Resend invitation email</button>
-        </form>
-      </li>
-    {% endif %}
-    {% if original.admin_frontend_url %}
-      <li>
-        <form method="post" action="{% url 'admin:tenants_tenantsite_send_login_link' original.pk %}">
-          {% csrf_token %}
-          <button type="submit" class="historylink">Send login link</button>
         </form>
       </li>
     {% endif %}

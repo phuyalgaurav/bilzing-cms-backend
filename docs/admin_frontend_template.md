@@ -20,6 +20,7 @@ Every deployment receives these variables:
 | --- | --- |
 | `NEXT_PUBLIC_TENANT_KEY` | Immutable tenant identifier sent as `X-Tenant-Key`. |
 | `NEXT_PUBLIC_API_URL` | Base URL of the shared Django backend. |
+| `CMS_API_INTERNAL_URL` | Optional server-only Django URL used by Next.js auth routes in private/Docker networks. |
 | `NEXT_PUBLIC_ADMIN_THEME` | JSON fallback containing the theme captured when the deployment was created. |
 
 On application startup, fetch the current configuration from:
@@ -127,7 +128,9 @@ X-Tenant-Key: {tenant key}
 Support these authentication routes:
 
 - `/login`
-- `/invite?token=...` using `POST /api/v1/auth/invitations/accept/`
+- `/invite?token=...` for employees using `POST /api/v1/auth/invitations/accept/`
+- `/forgot-password` using `POST /api/v1/auth/password-reset/`
+- `/reset-password?token=...` using `POST /api/v1/auth/password-reset/confirm/`
 - automatic access-token refresh using `POST /api/v1/auth/token/refresh/`
 - logout that clears all local authentication state
 

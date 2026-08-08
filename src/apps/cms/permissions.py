@@ -1,6 +1,6 @@
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 
-from .models import TenantRole
+from .models import TenantMember, TenantRole
 
 ROLE_RANK = {
     TenantRole.VIEWER: 1,
@@ -15,10 +15,18 @@ class HasTenantRole(BasePermission):
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated or not request.auth:
             return False
-        return (
-            request.auth.get("tenant_key") == getattr(request, "tenant_id", None)
-            and ROLE_RANK.get(request.auth.get("role"), 0)
-            >= ROLE_RANK[self.minimum_role]
+        if request.auth.get("tenant_key") != getattr(request, "tenant_id", None):
+            return False
+        # The tenant database is authoritative. This immediately applies role
+        # changes and membership revocation instead of trusting a stale JWT
+        # claim until the access token expires.
+        member = TenantMember.objects.filter(
+            email__iexact=request.user.email,
+            is_active=True,
+        ).only("role").first()
+        return bool(
+            member
+            and ROLE_RANK.get(member.role, 0) >= ROLE_RANK[self.minimum_role]
         )
 
 
@@ -38,7 +46,7 @@ class TenantContentPermission(BasePermission):
     """Permission for public-facing content views.
 
     - Anonymous users can read published + public content.
-    - Authenticated tenant members with viewer+ role see all published content.
+    - Authenticated tenant members with viewer+ role see all tenant content.
     - Editors can create/edit; admins can delete.
     """
 

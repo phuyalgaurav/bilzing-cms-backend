@@ -1,7 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core import signing
-from django.utils import timezone
+from django.db import transaction
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
@@ -10,7 +10,19 @@ from rest_framework_simplejwt.serializers import (
 )
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import MediaBlock, ModuleRecord, Navigation, Page, Post, TenantMember
+from apps.tenants.services.account_email import (
+    send_member_invitation,
+    send_member_password_reset,
+)
+
+from .models import (
+    MediaBlock,
+    Navigation,
+    Page,
+    Post,
+    TenantMember,
+    TenantRole,
+)
 
 User = get_user_model()
 
@@ -39,77 +51,39 @@ class MediaBlockSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
-class ModuleRecordSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = ModuleRecord
-        fields = (
-            "id",
-            "module_key",
-            "resource_type",
-            "title",
-            "slug",
-            "status",
-            "visibility",
-            "published_at",
-            "sort_order",
-            "data",
-            "created_at",
-            "updated_at",
-        )
-        read_only_fields = (
-            "id",
-            "module_key",
-            "resource_type",
-            "created_at",
-            "updated_at",
-        )
-
-    def validate_data(self, value):
-        if not isinstance(value, dict):
-            raise serializers.ValidationError("Data must be a JSON object.")
-        return value
-
-    def validate(self, attrs):
-        view = self.context.get("view")
-        module_key = view.kwargs.get("module_key") if view else None
-        resource_type = view.kwargs.get("resource_type") if view else None
-        slug = attrs.get("slug", getattr(self.instance, "slug", None))
-        duplicate = ModuleRecord.objects.filter(
-            module_key=module_key,
-            resource_type=resource_type,
-            slug=slug,
-        )
-        if self.instance:
-            duplicate = duplicate.exclude(pk=self.instance.pk)
-        if slug and duplicate.exists():
-            raise serializers.ValidationError(
-                {"slug": "This slug already exists in the module resource."}
-            )
-        status_value = attrs.get("status", getattr(self.instance, "status", None))
-        if status_value == ModuleRecord.STATUS_PUBLISHED and not attrs.get(
-            "published_at", getattr(self.instance, "published_at", None)
-        ):
-            attrs["published_at"] = timezone.now()
-        return attrs
-
-
-class PublicModuleSubmissionSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = ModuleRecord
-        fields = ("id", "title", "data", "created_at")
-        read_only_fields = ("id", "created_at")
-
-    def validate_data(self, value):
-        if not isinstance(value, dict):
-            raise serializers.ValidationError("Data must be a JSON object.")
-        return value
-
-
 class TenantMemberSerializer(serializers.ModelSerializer):
     class Meta:
         model = TenantMember
         fields = ("id", "email", "role", "is_active", "created_at", "updated_at")
         read_only_fields = ("id", "created_at", "updated_at")
+
+    def validate_email(self, value):
+        return value.lower().strip()
+
+    def validate(self, attrs):
+        if self.instance:
+            tenant = self.context["request"].tenant
+            is_primary_admin = self.instance.email.lower() == tenant.admin_email.lower()
+            next_email = attrs.get("email", self.instance.email).lower()
+            next_role = attrs.get("role", self.instance.role)
+            next_is_active = attrs.get("is_active", self.instance.is_active)
+            if is_primary_admin and (
+                next_email != tenant.admin_email.lower()
+                or next_role != TenantRole.SUPER_ADMIN
+                or not next_is_active
+            ):
+                raise serializers.ValidationError(
+                    "The primary tenant administrator must remain an active "
+                    "Super Admin."
+                )
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        with transaction.atomic(using=request.tenant_id):
+            member = super().create(validated_data)
+            send_member_invitation(request.tenant, member.email)
+        return member
 
 
 class TenantTokenObtainPairSerializer(TokenObtainPairSerializer):
@@ -143,9 +117,26 @@ class TenantTokenRefreshSerializer(TokenRefreshSerializer):
             raise serializers.ValidationError(
                 "The refresh token belongs to another tenant."
             )
-        data = super().validate(attrs)
+        user = (
+            User.objects.using("default")
+            .filter(pk=refresh.get("user_id"), is_active=True)
+            .first()
+        )
+        member = (
+            TenantMember.objects.filter(
+                email__iexact=user.email, is_active=True
+            ).first()
+            if user
+            else None
+        )
+        if not member:
+            raise serializers.ValidationError(
+                "This user is not an active member of the tenant."
+            )
+        refresh["role"] = member.role
+        data = super().validate({"refresh": str(refresh)})
         data["tenant_key"] = refresh["tenant_key"]
-        data["role"] = refresh["role"]
+        data["role"] = member.role
         return data
 
 
@@ -197,3 +188,59 @@ class AcceptTenantInvitationSerializer(serializers.Serializer):
             "tenant_key": self.context["request"].tenant_id,
             "role": member.role,
         }
+
+
+class TenantPasswordResetRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+    def save(self):
+        email = self.validated_data["email"].lower().strip()
+        member = TenantMember.objects.filter(
+            email__iexact=email, is_active=True
+        ).first()
+        user = (
+            User.objects.using("default")
+            .filter(email__iexact=email, is_active=True)
+            .first()
+        )
+        if member and user:
+            send_member_password_reset(self.context["request"].tenant, email)
+
+
+class TenantPasswordResetConfirmSerializer(serializers.Serializer):
+    token = serializers.CharField()
+    password = serializers.CharField(write_only=True, min_length=8)
+
+    def validate(self, attrs):
+        try:
+            payload = signing.loads(
+                attrs["token"], salt="tenant-password-reset", max_age=60 * 60
+            )
+        except signing.BadSignature as exc:
+            raise serializers.ValidationError(
+                "The password reset link is invalid or expired."
+            ) from exc
+        request = self.context["request"]
+        if payload.get("tenant") != request.tenant_id:
+            raise serializers.ValidationError(
+                "The password reset link belongs to another tenant."
+            )
+        member = TenantMember.objects.filter(
+            email__iexact=payload.get("email", ""), is_active=True
+        ).first()
+        user = (
+            User.objects.using("default")
+            .filter(email__iexact=payload.get("email", ""), is_active=True)
+            .first()
+        )
+        if not member or not user:
+            raise serializers.ValidationError("This CMS account is not active.")
+        validate_password(attrs["password"], user=user)
+        attrs["user"] = user
+        return attrs
+
+    def save(self):
+        user = self.validated_data["user"]
+        user.set_password(self.validated_data["password"])
+        user.save(using="default", update_fields=["password", "updated_at"])
+        return user

@@ -107,21 +107,24 @@ def deploy_tenant_admin_to_vercel(
     response = requests.post(
         f"{API_ROOT}/v13/deployments",
         headers=_headers(),
-        params=_team_params(forceNew="1"),
+        params=_team_params(forceNew="1", skipAutoDetectionConfirmation="1"),
         json={
             "name": project_name,
             "project": project_id,
-            "target": "production",
             "gitSource": {
                 "type": "github",
                 "repoId": settings.ADMIN_PANEL_REPOSITORY,
-                "ref": "main",
+                "ref": "refs/heads/main",
             },
             "meta": {"tenantKey": tenant_key},
         },
         timeout=30,
     )
-    response.raise_for_status()
+    if not response.ok:
+        detail = response.text[:500]
+        raise VercelConfigurationError(
+            f"Vercel deployment failed ({response.status_code}): {detail}"
+        )
     data = response.json()
     url = data.get("url")
     if not url:

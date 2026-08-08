@@ -1,6 +1,6 @@
 from django.conf import settings
 
-from .local_admin import deploy_tenant_admin_locally
+from .local_admin import delete_tenant_admin_locally, deploy_tenant_admin_locally
 from .vercel import delete_tenant_admin_from_vercel, deploy_tenant_admin_to_vercel
 
 
@@ -17,6 +17,7 @@ def deploy_tenant_admin(tenant):
         result = deploy_tenant_admin_locally(
             tenant.tenant_key,
             api_url,
+            settings.ADMIN_PANEL_INTERNAL_API_URL,
             tenant.admin_theme,
             tenant.module_preset,
             tenant.enabled_modules,
@@ -43,9 +44,7 @@ def delete_tenant_admin(tenant):
     """Delete a tenant's provisioned admin deployment from its provider."""
     provider = tenant.admin_deployment_provider or settings.ADMIN_PANEL_DEPLOYMENT_MODE
     if provider == "local":
-        raise AdminFrontendConfigurationError(
-            "Local admin deployments must be removed from the local deployment directory."
-        )
+        return delete_tenant_admin_locally(tenant.tenant_key)
     if provider != "vercel":
         raise AdminFrontendConfigurationError("Unknown admin deployment provider")
     return delete_tenant_admin_from_vercel(tenant.tenant_key, tenant.domain)

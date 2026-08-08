@@ -30,7 +30,9 @@ Every tenant admin deployment is built from the one canonical repository describ
 | --- | --- | --- | --- | --- |
 | `POST` | `/api/v1/auth/token/` | Public, tenant required | `email`, `password` | Returns access and refresh JWTs containing `tenant_key` and `role`. |
 | `POST` | `/api/v1/auth/token/refresh/` | Refresh token | `refresh` | Returns a new access token. |
-| `POST` | `/api/v1/auth/invitations/accept/` | Signed invitation | `token`, `password` | Accepts the initial admin invitation, creates the global login, and returns tenant JWTs. |
+| `POST` | `/api/v1/auth/invitations/accept/` | Signed employee invitation | `token`, `password` | Accepts an employee invitation, creates the global login, and returns tenant JWTs. |
+| `POST` | `/api/v1/auth/password-reset/` | Public, tenant required | `email` | Sends a one-hour reset link when the address is an active tenant member. Always returns the same response. |
+| `POST` | `/api/v1/auth/password-reset/confirm/` | Signed reset link | `token`, `password` | Sets a new global CMS password for the active tenant member. |
 
 Access tokens expire after 15 minutes. Refresh tokens expire after seven days.
 
@@ -113,13 +115,15 @@ enabled contract instead of hardcoding a preset:
 
 | Method | Endpoint | Authentication | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/admin/modules/` | Viewer | Lists every enabled admin resource and its capabilities. |
-| `GET` | `/api/v1/public/modules/` | Public | Lists only resources usable by the consumer site. |
-| `GET/POST` | `/api/v1/admin/modules/{module}/{resource}/` | Viewer to read, Editor to create | Admin collection. |
-| `GET/PUT/PATCH/DELETE` | `/api/v1/admin/modules/{module}/{resource}/{slug}/` | Viewer to read, Editor to update, Super Admin to delete | Admin detail. |
-| `GET` | `/api/v1/public/modules/{module}/{resource}/` | Public | Published, public records only. |
-| `GET` | `/api/v1/public/modules/{module}/{resource}/{slug}/` | Public | One published, public record. |
-| `POST` | `/api/v1/public/modules/{module}/{resource}/` | Public, supported submission resources only | Creates a private draft for inquiries, bookings, orders, registrations, and similar intake flows. |
+| `GET` | `/api/v1/admin/modules/` | Viewer | Lists every enabled admin resource and its exact canonical endpoint. |
+| `GET` | `/api/v1/public/modules/` | Public | Lists only resources usable by the consumer site and their exact canonical endpoint. |
+| `GET/POST` | `/api/v1/{resource}/` | Public or Editor | Canonical resource collection. Exact paths are returned by the module directory. |
+| `GET/PUT/PATCH/DELETE` | `/api/v1/{resource}/{slug}/` | Public or role-based | Canonical resource detail. |
+| `GET/POST` | `/api/v1/admin/{resource}/` | Viewer to read, Editor to create | Canonical admin collection. |
+| `GET/PUT/PATCH/DELETE` | `/api/v1/admin/{resource}/{slug}/` | Viewer to read, Editor to update, Super Admin to delete | Canonical admin detail. |
+| `GET` | `/api/v1/{resource}/` | Public | Published, public records only. |
+| `GET` | `/api/v1/{resource}/{slug}/` | Public | One published, public record. |
+| `POST` | `/api/v1/{resource}/` | Public, supported submission resources only | Creates a private draft for inquiries, bookings, orders, registrations, and similar intake flows. |
 
 Generic module records contain `title`, `slug`, `status`, `visibility`,
 `published_at`, `sort_order`, and a module-specific JSON object in `data`.
@@ -130,24 +134,28 @@ data. Disabled modules, unknown resources, dedicated resources used at the
 wrong path, and unsupported public operations return `404`.
 
 Pages, navigations, posts, media, and members use their dedicated models. The
-module directory points clients to `/api/v1/pages/`, `/api/v1/navigations/`,
-`/api/v1/posts/`, `/api/v1/media/`, or `/api/v1/admin/members/` for those
-resources. All other module resources use the generic module paths above.
+module directory points clients to exact canonical paths such as
+`/api/v1/services/`, `/api/v1/products/`, `/api/v1/inquiries/`,
+`/api/v1/appointments/`, `/api/v1/properties/`, and `/api/v1/patients/`.
+The legacy `/api/v1/(admin|public)/modules/{module}/{resource}/` routes remain
+supported for existing clients. Colliding resource names use explicit paths:
+`membership-plans`, `subscription-plans`, `notification-subscriptions`,
+`recurring-subscriptions`, and `analytics-events`.
 
 ```bash
 # Admin publishes a service
-curl -X POST https://api.yourcms.com/api/v1/admin/modules/service_catalog/services/ \
+curl -X POST https://api.yourcms.com/api/v1/admin/services/ \
   -H 'Content-Type: application/json' \
   -H 'X-Tenant-Key: acme' \
   -H 'Authorization: Bearer ACCESS_TOKEN' \
   -d '{"title":"Consulting","slug":"consulting","status":"published","visibility":"public","data":{"duration_minutes":60}}'
 
 # Consumer site reads published services
-curl https://api.yourcms.com/api/v1/public/modules/service_catalog/services/ \
+curl https://api.yourcms.com/api/v1/services/ \
   -H 'X-Tenant-Key: acme'
 
 # Consumer site sends an inquiry; the server stores it as a private draft
-curl -X POST https://api.yourcms.com/api/v1/public/modules/contact_management/inquiries/ \
+curl -X POST https://api.yourcms.com/api/v1/inquiries/ \
   -H 'Content-Type: application/json' \
   -H 'X-Tenant-Key: acme' \
   -d '{"title":"Website enquiry","data":{"name":"Asha","email":"asha@example.com","message":"Please call me"}}'
