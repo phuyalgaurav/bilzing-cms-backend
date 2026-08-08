@@ -1,11 +1,8 @@
 name: Backend CI and production deploy
 
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -47,7 +44,6 @@ jobs:
   deploy:
     name: Deploy production backend
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -61,10 +57,38 @@ jobs:
     steps:
       - name: Validate deployment configuration
         run: |
+          normalized_user=$(printf '%s' "$VPS_USER" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          normalized_host=$(printf '%s' "$VPS_HOST" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          normalized_port=$(printf '%s' "$VPS_PORT" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          normalized_path=$(printf '%s' "$VPS_DEPLOY_PATH" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
           test -n "$VPS_HOST" || { echo "VPS_HOST is not configured" >&2; exit 1; }
           test -n "$VPS_USER" || { echo "VPS_USER is not configured" >&2; exit 1; }
           test -n "$VPS_DEPLOY_PATH" || { echo "VPS_DEPLOY_PATH is not configured" >&2; exit 1; }
           test -n "$SSH_PRIVATE_KEY" || { echo "DEPLOYMENT_KEY is not configured" >&2; exit 1; }
+          [[ "$normalized_user" =~ ^[a-zA-Z0-9._-]+$ ]] || {
+            echo "VPS_USER must contain only the SSH username, for example: root" >&2
+            exit 1
+          }
+          [[ "$normalized_host" != *"://"* && "$normalized_host" != *"@"* && "$normalized_host" != *"/"* ]] || {
+            echo "VPS_HOST must contain only the direct hostname or IP, without a user or URL scheme" >&2
+            exit 1
+          }
+          [[ "$normalized_port" =~ ^[0-9]+$ ]] || {
+            echo "VPS_PORT must be a number such as 22" >&2
+            exit 1
+          }
+          [[ "$normalized_path" = /* ]] || {
+            echo "VPS_DEPLOY_PATH must be absolute, for example: /root/bizing-cms-backend" >&2
+            exit 1
+          }
+
+          {
+            printf 'VPS_USER=%s\n' "$normalized_user"
+            printf 'VPS_HOST=%s\n' "$normalized_host"
+            printf 'VPS_PORT=%s\n' "$normalized_port"
+            printf 'VPS_DEPLOY_PATH=%s\n' "$normalized_path"
+          } >> "$GITHUB_ENV"
 
       - name: Configure SSH
         run: |
@@ -100,7 +124,11 @@ jobs:
           }
 
           git fetch --prune origin main
-          git switch main
+          if git show-ref --verify --quiet refs/heads/main; then
+            git switch main
+          else
+            git switch --track -c main origin/main
+          fi
           git merge --ff-only "$expected_sha"
           test "$(git rev-parse HEAD)" = "$expected_sha"
 
