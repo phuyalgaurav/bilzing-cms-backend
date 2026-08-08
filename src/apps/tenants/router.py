@@ -9,9 +9,7 @@ class TenantDatabaseRouter:
         if model._meta.app_label == "cms":
             key = get_current_tenant_key()
             if not key:
-                raise RuntimeError(
-                    f"Tenant model {model.__name__} was accessed without tenant context"
-                )
+                return None
             return register_tenant_database(key)
         return "default"
 

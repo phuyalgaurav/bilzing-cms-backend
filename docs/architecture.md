@@ -16,10 +16,11 @@ The migration router creates every non-CMS table in the default PostgreSQL datab
 4. SQLite is set to WAL mode with a 20-second busy timeout.
 5. Viewer, Editor, and Super Admin roles are seeded with the initial admin membership.
 6. If requested, the deployment adapter creates a configured instance of the one canonical admin frontend: a disposable copy and dev process locally, or an isolated Vercel project in production.
-7. The admin app loads current non-secret branding from `/api/v1/tenant-config/` so tenant customization does not fork source code.
-8. Brevo SMTP emails a signed, seven-day invitation when an admin frontend was deployed.
-9. The invitation endpoint creates the global login and returns a tenant-bound JWT.
-10. Success or failure is written to `DeploymentLog`.
+7. The Vercel adapter attaches the tenant's custom domain to the project and configures Cloudflare DNS automatically (CNAME for subdomains, A record for apex domains).
+8. The admin app loads current non-secret branding from `/api/v1/tenant-config/` so tenant customization does not fork source code.
+9. Brevo SMTP emails a signed, seven-day invitation when an admin frontend was deployed.
+10. The invitation endpoint creates the global login and returns a tenant-bound JWT.
+11. Success or failure is written to `DeploymentLog`.
 
 Global credentials and tenant authorization are deliberately separate. One global user can be represented by a tenant-local `TenantMember` record in multiple isolated databases without copying Django auth tables into every file.
 
@@ -32,3 +33,35 @@ Production does not maintain a hardcoded tenant CORS list. The `django-cors-head
 ## Concurrency and storage
 
 SQLite WAL permits concurrent readers but still serializes writes per tenant. Nginx applies per-IP general and write burst limits, while Gunicorn uses a bounded worker/thread count. Database files must be persisted on local block storage. Cloudflare R2 holds media objects at `tenants/<tenant_key>/media/...`; media is never stored in the database volume in production.
+
+## Deployment management
+
+Tenants can be managed from the Django admin control plane at any time after provisioning:
+
+- **Create/Redeploy**: The "Create admin deployment" button provisions a new Vercel project (or local dev server) when none exists. The "Redeploy" button triggers a fresh deployment with the current branding and module selection.
+- **Delete deployment**: Removes the Vercel project and its Cloudflare DNS record while retaining all CMS data in the tenant's SQLite database.
+- **Resend invitation**: Generates a new signed invitation link and emails it to the tenant admin.
+- **Send login link**: Sends a time-limited login link to an existing tenant admin.
+
+All deployment operations are Celery tasks that write status and error details to `DeploymentLog`. Bulk actions are available from the tenant list view.
+
+## Cloudflare DNS automation
+
+When `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID`, and `CLOUDFLARE_ZONE_NAME` are configured, the Vercel deployment adapter automatically manages DNS records for each tenant's custom domain:
+
+- **Subdomains** (e.g., `app.yourcms.com`): A CNAME record pointing to `cname.vercel-dns.com`.
+- **Apex domains** (e.g., `yourcms.com`): An A record pointing to `76.76.21.21`.
+
+Records are created during provisioning and redeployment, and removed when a deployment is deleted. The DNS records are set to DNS-only mode (no Cloudflare proxy) to avoid interfering with Vercel's SSL certificate issuance. A comment tag identifies them as managed by Bilzing CMS.
+
+## RBAC
+
+Each tenant database contains `TenantRole` and `TenantMember` tables. Three roles are seeded at provisioning:
+
+| Role | Permissions |
+|------|------------|
+| **Viewer** | Read-only access to published content |
+| **Editor** | Create, update, and publish content |
+| **Super Admin** | Full access including delete and user management |
+
+JWT tokens carry both `tenant_key` and `role`. The backend verifies that the token's tenant claim matches the request's resolved tenant on every API call. Private (non-public) content requires an authenticated viewer token even for read operations. Anonymous users can only see published, public content.

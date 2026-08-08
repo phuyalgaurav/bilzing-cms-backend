@@ -32,7 +32,7 @@ bilzing-cms-backend/
         │   ├── router.py                 # global versus CMS app isolation
         │   ├── signals.py                # enqueue provisioning after commit
         │   ├── tasks.py                  # migration, WAL, seed, deploy, invite
-        │   ├── services/                 # local/Vercel admin deploy + Brevo email
+        │   ├── services/                 # local/Vercel admin deploy, Cloudflare DNS, Brevo email
         │   └── management/commands/
         │       └── migrate_tenants.py
         └── cms/                          # tenant database application
@@ -53,7 +53,7 @@ The global PostgreSQL database contains `TenantSite`, `DeploymentLog`, global us
 2. Put the full certificate chain and private key at the paths configured by `TLS_CERTIFICATE_PATH` and `TLS_PRIVATE_KEY_PATH`. The certificate must cover the platform wildcard and every custom domain routed by this Nginx instance.
 3. Run `docker compose -f prod.yml up --build -d`.
 4. Create a global superuser with `docker compose -f prod.yml exec web python manage.py createsuperuser`.
-5. Add a `TenantSite` in the control-plane admin. Enable **Provision admin frontend** to create a tenant-configured Vercel deployment from the one canonical admin repository. Celery also creates and migrates the tenant database, enables WAL and a 20-second busy timeout, seeds all roles plus the initial Super Admin membership, sends the invitation, and records the outcome in `DeploymentLog`.
+5. Add a `TenantSite` in the control-plane admin. Enable **Provision admin frontend** to create a tenant-configured Vercel deployment from the one canonical admin repository. Celery also creates and migrates the tenant database, enables WAL and a 20-second busy timeout, seeds all roles plus the initial Super Admin membership, configures Cloudflare DNS for the tenant's custom domain, sends the invitation, and records the outcome in `DeploymentLog`.
 
 The web startup applies global PostgreSQL migrations and runs `migrate_tenants`. PostgreSQL data and tenant SQLite files use separate persistent Docker volumes.
 
@@ -77,7 +77,7 @@ GET|POST /api/v1/navigations/
 GET|POST /api/v1/media/
 ```
 
-Anonymous reads are limited to published content where a resource has publication state. Viewer tokens are read-only, Editors can create/update, and only Super Admins can delete. JWTs carry both `tenant_key` and `role`; a token for one tenant is rejected on another tenant request.
+Anonymous reads are limited to published, public content. Private content requires an authenticated Viewer token. Editors can create/update, and only Super Admins can delete. JWTs carry both `tenant_key` and `role`; a token for one tenant is rejected on another tenant request.
 
 Run all pending tenant migrations with:
 

@@ -225,10 +225,10 @@ class TenantModelViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = self.queryset.all()
-        if not IsTenantViewer().has_permission(self.request, self) and hasattr(
-            queryset.model, "status"
-        ):
+        if not IsTenantViewer().has_permission(self.request, self):
             queryset = queryset.filter(status="published")
+            if hasattr(queryset.model, "visibility"):
+                queryset = queryset.filter(visibility="public")
         return queryset
 
 

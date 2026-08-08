@@ -30,6 +30,9 @@ env = environ.Env(
         str,
         "npm run dev -- --hostname 0.0.0.0 --port {port}",
     ),
+    CLOUDFLARE_API_TOKEN=(str, ""),
+    CLOUDFLARE_ZONE_ID=(str, ""),
+    CLOUDFLARE_ZONE_NAME=(str, ""),
 )
 
 DEBUG = env("DJANGO_DEBUG")
@@ -134,6 +137,18 @@ MEDIA_URL = "/media/"
 
 CORS_ALLOWED_ORIGINS = env("CORS_ALLOWED_ORIGINS")
 CORS_ALLOW_ALL_ORIGINS = DEBUG and not CORS_ALLOWED_ORIGINS
+CORS_ALLOW_HEADERS = [
+    "accept",
+    "accept-encoding",
+    "authorization",
+    "content-type",
+    "dnt",
+    "origin",
+    "user-agent",
+    "x-csrftoken",
+    "x-requested-with",
+    "x-tenant-key",
+]
 CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS")
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 USE_X_FORWARDED_HOST = True
@@ -181,6 +196,9 @@ ADMIN_PANEL_LOCAL_DEV_COMMAND = env("ADMIN_PANEL_LOCAL_DEV_COMMAND")
 VERCEL_TOKEN = env("VERCEL_TOKEN", default="")
 VERCEL_TEAM_ID = env("VERCEL_TEAM_ID", default="")
 VERCEL_PROJECT_PREFIX = env("VERCEL_PROJECT_PREFIX", default="cms")
+CLOUDFLARE_API_TOKEN = env("CLOUDFLARE_API_TOKEN", default="")
+CLOUDFLARE_ZONE_ID = env("CLOUDFLARE_ZONE_ID", default="")
+CLOUDFLARE_ZONE_NAME = env("CLOUDFLARE_ZONE_NAME", default="")
 
 # Brevo transactional email is delivered through Django's SMTP backend. Use a
 # Brevo SMTP key here, never the Brevo API key or account password.

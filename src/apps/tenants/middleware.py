@@ -5,6 +5,11 @@ from .context import reset_current_tenant_key, set_current_tenant_key
 from .databases import register_tenant_database
 from .models import TenantSite
 
+PUBLIC_API_PREFIXES = (
+    "/api/v1/auth/invitations/accept/",
+    "/api/v1/tenant-config/",
+)
+
 
 class TenantIdentificationMiddleware:
     """Resolve an active tenant from an API header, custom domain, or subdomain."""
@@ -24,9 +29,11 @@ class TenantIdentificationMiddleware:
                 register_tenant_database(tenant.tenant_key)
                 token = set_current_tenant_key(tenant.tenant_key)
             elif request.path.startswith("/api/v1/"):
-                return JsonResponse(
-                    {"detail": "An active tenant could not be resolved."}, status=404
-                )
+                if not any(request.path.startswith(p) for p in PUBLIC_API_PREFIXES):
+                    return JsonResponse(
+                        {"detail": "An active tenant could not be resolved."},
+                        status=404,
+                    )
             return self.get_response(request)
         finally:
             if token is not None:

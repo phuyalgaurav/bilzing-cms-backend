@@ -35,8 +35,25 @@ class IsTenantAdmin(HasTenantRole):
 
 
 class TenantContentPermission(BasePermission):
+    """Permission for public-facing content views.
+
+    - Anonymous users can read published + public content.
+    - Authenticated tenant members with viewer+ role see all published content.
+    - Editors can create/edit; admins can delete.
+    """
+
     def has_permission(self, request, view):
         if request.method in SAFE_METHODS:
+            return True
+        if request.method == "DELETE":
+            return IsTenantAdmin().has_permission(request, view)
+        return IsTenantEditor().has_permission(request, view)
+
+    def has_object_permission(self, request, view, obj):
+        if request.method in SAFE_METHODS:
+            if hasattr(obj, "visibility"):
+                if obj.visibility == "private":
+                    return IsTenantViewer().has_permission(request, view)
             return True
         if request.method == "DELETE":
             return IsTenantAdmin().has_permission(request, view)

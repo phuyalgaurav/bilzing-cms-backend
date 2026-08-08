@@ -390,3 +390,27 @@ class TenantIsolationAPITests(TransactionTestCase):
                 message__contains="deployment skipped",
             ).exists()
         )
+
+    @patch("apps.tenants.tasks.deploy_tenant_admin")
+    def test_admin_frontend_can_be_redeployed_without_reprovisioning(self, deploy):
+        from apps.tenants.tasks import redeploy_tenant_admin_task
+
+        deploy.return_value = {
+            "url": "https://updated-tenant.vercel.app",
+            "id": "deployment-2",
+            "provider": "vercel",
+        }
+
+        result = redeploy_tenant_admin_task.run(self.tenant.pk)
+
+        self.assertEqual(result, "https://updated-tenant.vercel.app")
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.admin_frontend_url, result)
+        self.assertTrue(
+            DeploymentLog.objects.filter(
+                tenant=self.tenant,
+                status="ready",
+                message="Admin frontend redeployment completed",
+                external_id="deployment-2",
+            ).exists()
+        )

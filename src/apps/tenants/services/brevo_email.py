@@ -37,6 +37,16 @@ def send_admin_invitation(to, tenant_name, invitation_url):
     )
 
 
+def send_login_link(to, tenant_name, login_url):
+    return _send(
+        to,
+        f"Log in to {tenant_name}",
+        f"<h1>Log in to {html.escape(tenant_name)}</h1>"
+        f'<p><a href="{html.escape(login_url)}">Click here to log in</a>. '
+        "This link will expire soon.</p>",
+    )
+
+
 def send_password_reset(to, reset_url):
     return _send(
         to,

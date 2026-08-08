@@ -73,6 +73,26 @@ class ModuleConfigurationTests(TestCase):
         self.assertEqual(form.cleaned_data["admin_theme"]["primary_color"], "#d4ff00")
         self.assertIn("login_background_url", form.cleaned_data["admin_theme"])
 
+    def test_logo_url_is_saved_into_the_runtime_theme(self):
+        form = TenantSiteAdminForm(
+            data={
+                "name": "Branded CMS",
+                "tenant_key": "branded-cms",
+                "domain": "branded.example",
+                "admin_email": "owner@example.com",
+                "module_preset": "general_business",
+                "enabled_modules": [],
+                "logo_url": "https://cdn.example.com/brand-logo.svg",
+                "admin_theme": json.dumps(default_admin_theme()),
+            }
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(
+            form.cleaned_data["admin_theme"]["logo_url"],
+            "https://cdn.example.com/brand-logo.svg",
+        )
+
     def test_admin_theme_rejects_unknown_layout_choices(self):
         theme = default_admin_theme()
         theme["sidebar_position"] = "top"

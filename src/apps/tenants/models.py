@@ -66,6 +66,10 @@ class TenantSite(TimeAuditModel):
         self.admin_theme = normalized_admin_theme(self.admin_theme)
         super().save(*args, **kwargs)
 
+    @property
+    def has_deployment(self):
+        return bool(self.admin_frontend_url)
+
     def has_module(self, module_key):
         return module_key in self.enabled_modules
 

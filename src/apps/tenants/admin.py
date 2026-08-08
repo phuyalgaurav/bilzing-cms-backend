@@ -2,14 +2,19 @@ import json
 import re
 
 from django import forms
-from django.contrib import admin
-from django.core.exceptions import ValidationError
+from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.core import signing
+from django.db import transaction
 from django.core.validators import URLValidator
 from django.db import models
+from django.http import HttpResponseRedirect
+from django.urls import path, reverse
 from django_json_widget.widgets import JSONEditorWidget
 
 from .models import DeploymentLog, TenantSite
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
+from .services.brevo_email import send_admin_invitation
 from .theme import default_admin_theme, normalized_admin_theme
 
 COLOR_PATTERN = re.compile(
@@ -34,6 +39,14 @@ THEME_URL_KEYS = (
 
 
 class TenantSiteAdminForm(forms.ModelForm):
+    logo_url = forms.URLField(
+        required=False,
+        label="Admin logo URL",
+        help_text=(
+            "A public HTTP(S) image URL shown in this tenant's admin sidebar. "
+            "It is included in the next deployment."
+        ),
+    )
     enabled_modules = forms.MultipleChoiceField(
         choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
         widget=forms.CheckboxSelectMultiple,
@@ -60,11 +73,13 @@ class TenantSiteAdminForm(forms.ModelForm):
             self.initial["admin_theme"] = normalized_admin_theme(
                 self.instance.admin_theme
             )
+            self.initial["logo_url"] = self.initial["admin_theme"]["logo_url"]
         elif not self.is_bound:
             self.initial["enabled_modules"] = resolve_modules(
                 "general_business"
             ).enabled_modules
             self.initial["admin_theme"] = default_admin_theme()
+            self.initial["logo_url"] = ""
 
     def clean_enabled_modules(self):
         preset = self.cleaned_data.get("module_preset", "general_business")
@@ -103,6 +118,14 @@ class TenantSiteAdminForm(forms.ModelForm):
             raise ValidationError(errors)
         return theme
 
+    def clean(self):
+        cleaned_data = super().clean()
+        theme = cleaned_data.get("admin_theme")
+        if isinstance(theme, dict):
+            theme["logo_url"] = cleaned_data.get("logo_url", "")
+            cleaned_data["admin_theme"] = theme
+        return cleaned_data
+
     class Media:
         js = ("tenants/admin/tenant_modules.js",)
 
@@ -110,6 +133,7 @@ class TenantSiteAdminForm(forms.ModelForm):
 @admin.register(TenantSite)
 class TenantSiteAdmin(admin.ModelAdmin):
     form = TenantSiteAdminForm
+    change_form_template = "admin/tenants/tenantsite/change_form.html"
     list_display = (
         "name",
         "tenant_key",
@@ -117,6 +141,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
         "admin_email",
         "module_preset",
         "provision_admin_frontend",
+        "deployment_status",
         "admin_deployment_provider",
         "is_active",
     )
@@ -127,6 +152,12 @@ class TenantSiteAdmin(admin.ModelAdmin):
         "admin_deployment_provider",
     )
     search_fields = ("name", "tenant_key", "domain", "admin_email")
+    actions = (
+        "redeploy_admin_frontends",
+        "delete_admin_deployments",
+        "resend_invitations",
+        "send_login_links",
+    )
     readonly_fields = (
         "admin_frontend_url",
         "admin_deployment_provider",
@@ -136,6 +167,12 @@ class TenantSiteAdmin(admin.ModelAdmin):
     formfield_overrides = {
         models.JSONField: {"widget": JSONEditorWidget},
     }
+
+    def deployment_status(self, obj):
+        if obj.admin_frontend_url:
+            return "Deployed"
+        return "Not deployed"
+    deployment_status.short_description = "Deployment"
     fieldsets = (
         (
             "Tenant",
@@ -157,6 +194,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "provision_admin_frontend",
+                    "logo_url",
                     "admin_theme",
                     "admin_frontend_url",
                     "admin_deployment_provider",
@@ -169,6 +207,229 @@ class TenantSiteAdmin(admin.ModelAdmin):
         ),
         ("Audit", {"fields": ("created_at", "updated_at")}),
     )
+
+    @admin.action(description="Redeploy selected tenant admin frontends")
+    def redeploy_admin_frontends(self, request, queryset):
+        from .tasks import redeploy_tenant_admin_task
+
+        tenant_ids = list(queryset.values_list("pk", flat=True))
+        for tenant_id in tenant_ids:
+            transaction.on_commit(
+                lambda tenant_id=tenant_id: redeploy_tenant_admin_task.delay(tenant_id)
+            )
+        self.message_user(
+            request,
+            f"Queued admin frontend redeployment for {len(tenant_ids)} tenant(s).",
+        )
+
+    @admin.action(description="Delete admin deployments for selected tenants")
+    def delete_admin_deployments(self, request, queryset):
+        from .tasks import delete_tenant_admin_task
+
+        deployed = queryset.filter(admin_frontend_url__isnull=False).exclude(
+            admin_frontend_url=""
+        )
+        tenant_ids = list(deployed.values_list("pk", flat=True))
+        if not tenant_ids:
+            self.message_user(
+                request,
+                "No tenants with active deployments were selected.",
+                messages.WARNING,
+            )
+            return
+        for tenant_id in tenant_ids:
+            transaction.on_commit(
+                lambda tenant_id=tenant_id: delete_tenant_admin_task.delay(tenant_id)
+            )
+        self.message_user(
+            request,
+            f"Queued admin frontend deletion for {len(tenant_ids)} tenant(s).",
+        )
+
+    @admin.action(description="Resend invitation emails to selected tenants")
+    def resend_invitations(self, request, queryset):
+        from .tasks import resend_invitation_task
+
+        tenant_ids = list(queryset.values_list("pk", flat=True))
+        for tenant_id in tenant_ids:
+            transaction.on_commit(
+                lambda tenant_id=tenant_id: resend_invitation_task.delay(tenant_id)
+            )
+        self.message_user(
+            request,
+            f"Queued invitation resend for {len(tenant_ids)} tenant(s).",
+        )
+
+    @admin.action(description="Send login links to selected tenant admins")
+    def send_login_links(self, request, queryset):
+        from .tasks import send_login_link_task
+
+        deployed = queryset.filter(admin_frontend_url__isnull=False).exclude(
+            admin_frontend_url=""
+        )
+        tenant_ids = list(deployed.values_list("pk", flat=True))
+        if not tenant_ids:
+            self.message_user(
+                request,
+                "No tenants with active deployments were selected.",
+                messages.WARNING,
+            )
+            return
+        for tenant_id in tenant_ids:
+            transaction.on_commit(
+                lambda tenant_id=tenant_id: send_login_link_task.delay(tenant_id)
+            )
+        self.message_user(
+            request,
+            f"Queued login link send for {len(tenant_ids)} tenant(s).",
+        )
+
+    def get_urls(self):
+        urls = super().get_urls()
+        custom_urls = [
+            path(
+                "<path:object_id>/redeploy/",
+                self.admin_site.admin_view(self.redeploy_admin_frontend),
+                name="tenants_tenantsite_redeploy",
+            ),
+            path(
+                "<path:object_id>/delete-deployment/",
+                self.admin_site.admin_view(self.delete_admin_frontend),
+                name="tenants_tenantsite_delete_deployment",
+            ),
+            path(
+                "<path:object_id>/resend-invitation/",
+                self.admin_site.admin_view(self.resend_invitation),
+                name="tenants_tenantsite_resend_invitation",
+            ),
+            path(
+                "<path:object_id>/send-login-link/",
+                self.admin_site.admin_view(self.send_login_link),
+                name="tenants_tenantsite_send_login_link",
+            ),
+        ]
+        return custom_urls + urls
+
+    def redeploy_admin_frontend(self, request, object_id):
+        tenant = self.get_object(request, object_id)
+        if tenant is None:
+            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
+        if not self.has_change_permission(request, tenant):
+            raise PermissionDenied
+        if request.method != "POST":
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        transaction.on_commit(
+            lambda: self._queue_redeployment(tenant.pk)
+        )
+        self.message_user(request, f"Queued admin frontend redeployment for {tenant.name}.")
+        return HttpResponseRedirect(
+            reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+        )
+
+    def delete_admin_frontend(self, request, object_id):
+        tenant = self.get_object(request, object_id)
+        if tenant is None:
+            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
+        if not self.has_change_permission(request, tenant):
+            raise PermissionDenied
+        if request.method != "POST":
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        if not tenant.admin_frontend_url:
+            self.message_user(
+                request,
+                f"{tenant.name} has no active deployment to delete.",
+                messages.WARNING,
+            )
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        transaction.on_commit(lambda: self._queue_deletion(tenant.pk))
+        self.message_user(request, f"Queued admin frontend deletion for {tenant.name}.")
+        return HttpResponseRedirect(
+            reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+        )
+
+    def resend_invitation(self, request, object_id):
+        tenant = self.get_object(request, object_id)
+        if tenant is None:
+            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
+        if not self.has_change_permission(request, tenant):
+            raise PermissionDenied
+        if request.method != "POST":
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        if not tenant.admin_frontend_url:
+            self.message_user(
+                request,
+                f"{tenant.name} has no admin frontend deployed. Deploy first before sending invitations.",
+                messages.WARNING,
+            )
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        transaction.on_commit(lambda: self._queue_resend_invitation(tenant.pk))
+        self.message_user(
+            request, f"Queued invitation resend for {tenant.name}."
+        )
+        return HttpResponseRedirect(
+            reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+        )
+
+    def send_login_link(self, request, object_id):
+        tenant = self.get_object(request, object_id)
+        if tenant is None:
+            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
+        if not self.has_change_permission(request, tenant):
+            raise PermissionDenied
+        if request.method != "POST":
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        if not tenant.admin_frontend_url:
+            self.message_user(
+                request,
+                f"{tenant.name} has no admin frontend deployed. Deploy first before sending login links.",
+                messages.WARNING,
+            )
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        transaction.on_commit(lambda: self._queue_send_login_link(tenant.pk))
+        self.message_user(
+            request, f"Queued login link send for {tenant.name}."
+        )
+        return HttpResponseRedirect(
+            reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+        )
+
+    @staticmethod
+    def _queue_redeployment(tenant_id):
+        from .tasks import redeploy_tenant_admin_task
+
+        redeploy_tenant_admin_task.delay(tenant_id)
+
+    @staticmethod
+    def _queue_deletion(tenant_id):
+        from .tasks import delete_tenant_admin_task
+
+        delete_tenant_admin_task.delay(tenant_id)
+
+    @staticmethod
+    def _queue_resend_invitation(tenant_id):
+        from .tasks import resend_invitation_task
+
+        resend_invitation_task.delay(tenant_id)
+
+    @staticmethod
+    def _queue_send_login_link(tenant_id):
+        from .tasks import send_login_link_task
+
+        send_login_link_task.delay(tenant_id)
 
 
 @admin.register(DeploymentLog)

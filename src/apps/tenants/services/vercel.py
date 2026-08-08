@@ -3,6 +3,8 @@ import json
 import requests
 from django.conf import settings
 
+from .cloudflare import configure_tenant_domain, remove_tenant_domain
+
 API_ROOT = "https://api.vercel.com"
 
 
@@ -63,8 +65,21 @@ def _upsert_environment(project_id, environment):
     response.raise_for_status()
 
 
+def _add_project_domain(project_id, domain):
+    response = requests.post(
+        f"{API_ROOT}/v10/projects/{project_id}/domains",
+        headers=_headers(),
+        params=_team_params(),
+        json={"name": domain},
+        timeout=30,
+    )
+    # Vercel returns a conflict if the domain is already attached to this project.
+    if response.status_code not in (200, 201, 409):
+        response.raise_for_status()
+
+
 def deploy_tenant_admin_to_vercel(
-    tenant_key, api_url, theme, module_preset, enabled_modules
+    tenant_key, api_url, theme, module_preset, enabled_modules, domain
 ):
     if not settings.VERCEL_TOKEN or not settings.ADMIN_PANEL_REPOSITORY:
         raise VercelConfigurationError(
@@ -87,6 +102,8 @@ def deploy_tenant_admin_to_vercel(
             ),
         },
     )
+    _add_project_domain(project_id, domain)
+    configure_tenant_domain(domain)
     response = requests.post(
         f"{API_ROOT}/v13/deployments",
         headers=_headers(),
@@ -112,3 +129,20 @@ def deploy_tenant_admin_to_vercel(
     if not url.startswith(("http://", "https://")):
         url = f"https://{url}"
     return {"url": url, "id": data.get("id", ""), "raw": data}
+
+
+def delete_tenant_admin_from_vercel(tenant_key, domain):
+    """Remove the dedicated Vercel project and its managed DNS record."""
+    if not settings.VERCEL_TOKEN:
+        raise VercelConfigurationError("VERCEL_TOKEN is required")
+    project_name = f"{settings.VERCEL_PROJECT_PREFIX}-{tenant_key}"[:100]
+    response = requests.delete(
+        f"{API_ROOT}/v9/projects/{project_name}",
+        headers=_headers(),
+        params=_team_params(),
+        timeout=30,
+    )
+    if response.status_code != 404:
+        response.raise_for_status()
+    dns = remove_tenant_domain(domain)
+    return {"provider": "vercel", "dns": dns}
