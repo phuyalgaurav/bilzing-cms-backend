@@ -18,6 +18,47 @@ from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
 
 
 class ModuleConfigurationTests(TestCase):
+    def _tenant(self, tenant_key="managed-tenant"):
+        with patch("apps.tenants.tasks.provision_tenant_task.delay"):
+            return TenantSite.objects.create(
+                name="Managed Tenant",
+                tenant_key=tenant_key,
+                domain=f"{tenant_key}.example.com",
+                admin_email=f"owner@{tenant_key}.example.com",
+            )
+
+    def test_manage_cms_opens_the_full_tenant_scoped_admin_index(self):
+        operator = CustomUser.objects.create_superuser(
+            "operator@example.com", "Operator-password-726!"
+        )
+        tenant = self._tenant()
+        self.client.force_login(operator)
+
+        response = self.client.post(
+            reverse("admin:tenants_tenantsite_manage_cms", args=(tenant.pk,))
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], reverse("admin:index"))
+        self.assertEqual(self.client.session["cms_admin_tenant_key"], tenant.tenant_key)
+
+    @patch("apps.tenants.admin.delete_tenant_resources")
+    def test_admin_tenant_delete_runs_infrastructure_cleanup_first(self, cleanup):
+        operator = CustomUser.objects.create_superuser(
+            "operator@example.com", "Operator-password-726!"
+        )
+        tenant = self._tenant("delete-tenant")
+        self.client.force_login(operator)
+
+        response = self.client.post(
+            reverse("admin:tenants_tenantsite_delete", args=(tenant.pk,)),
+            {"post": "yes"},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        cleanup.assert_called_once()
+        self.assertFalse(TenantSite.objects.filter(pk=tenant.pk).exists())
+
     def test_django_admin_creates_tenant_owner_credentials_before_provisioning(self):
         operator = CustomUser.objects.create_superuser(
             "operator@example.com", "Operator-password-726!"
@@ -310,6 +351,29 @@ class VercelServiceTests(SimpleTestCase):
             )
 
         self.assertEqual(post.call_count, 1)
+
+    @patch("apps.tenants.services.vercel.remove_tenant_domain")
+    @patch("apps.tenants.services.vercel.requests.delete")
+    def test_deployment_deletion_detaches_domain_before_project_and_dns(
+        self, delete, remove_dns
+    ):
+        from .services.vercel import delete_tenant_admin_from_vercel
+
+        detached = Mock(status_code=204)
+        deleted_project = Mock(status_code=204)
+        delete.side_effect = [detached, deleted_project]
+        remove_dns.return_value = {"status": "deleted"}
+
+        result = delete_tenant_admin_from_vercel("acme", "admin.example.com")
+
+        self.assertEqual(result["domain"], "deleted")
+        self.assertEqual(result["project"], "deleted")
+        self.assertEqual(result["dns"], {"status": "deleted"})
+        self.assertIn(
+            "/v9/projects/cms-acme/domains/admin.example.com",
+            delete.call_args_list[0].args[0],
+        )
+        self.assertIn("/v9/projects/cms-acme", delete.call_args_list[1].args[0])
 
     @patch("apps.tenants.services.vercel.configure_tenant_domain")
     @patch("apps.tenants.services.vercel._add_project_domain")

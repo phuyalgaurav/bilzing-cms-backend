@@ -52,6 +52,8 @@ When `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID`, and `CLOUDFLARE_ZONE_NAME` ar
 - **Subdomains** (e.g., `app.yourcms.com`): A CNAME record pointing to `cname.vercel-dns.com`.
 - **Apex domains** (e.g., `yourcms.com`): An A record pointing to `76.76.21.21`.
 
+Deleting an admin deployment explicitly detaches its custom domain from Vercel, deletes the Vercel project, and removes the managed Cloudflare DNS record. Deleting a tenant from Django Admin performs that cleanup first, then removes the tenant SQLite database, SQLite journal files, tenant-scoped media (including orphaned R2 objects), and login accounts that are not members of another tenant. Shared or Django-staff accounts are retained.
+
 Records are created during provisioning and redeployment, and removed when a deployment is deleted. The DNS records are set to DNS-only mode (no Cloudflare proxy) to avoid interfering with Vercel's SSL certificate issuance. A comment tag identifies them as managed by Bilzing CMS.
 
 ## RBAC

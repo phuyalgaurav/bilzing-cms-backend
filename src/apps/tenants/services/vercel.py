@@ -103,6 +103,19 @@ def _add_project_domain(project_id, domain):
     return response.json() if response.content else {}
 
 
+def _remove_project_domain(project_name, domain):
+    """Detach the hostname before deleting its Vercel project."""
+    response = requests.delete(
+        f"{API_ROOT}/v9/projects/{project_name}/domains/{domain}",
+        headers=_headers(),
+        params=_team_params(),
+        timeout=30,
+    )
+    if response.status_code not in (200, 204, 404):
+        response.raise_for_status()
+    return "absent" if response.status_code == 404 else "deleted"
+
+
 def deploy_tenant_admin_to_vercel(
     tenant_key, api_url, theme, module_preset, enabled_modules, domain
 ):
@@ -174,10 +187,11 @@ def deploy_tenant_admin_to_vercel(
 
 
 def delete_tenant_admin_from_vercel(tenant_key, domain):
-    """Remove the dedicated Vercel project and its managed DNS record."""
+    """Detach the custom domain, remove the project, then remove managed DNS."""
     if not settings.VERCEL_TOKEN:
         raise VercelConfigurationError("VERCEL_TOKEN is required")
     project_name = f"{settings.VERCEL_PROJECT_PREFIX}-{tenant_key}"[:100]
+    domain_status = _remove_project_domain(project_name, domain)
     response = requests.delete(
         f"{API_ROOT}/v9/projects/{project_name}",
         headers=_headers(),
@@ -187,4 +201,13 @@ def delete_tenant_admin_from_vercel(tenant_key, domain):
     if response.status_code != 404:
         response.raise_for_status()
     dns = remove_tenant_domain(domain)
-    return {"provider": "vercel", "dns": dns}
+    if dns["status"] == "error":
+        raise VercelConfigurationError(
+            f"Cloudflare DNS cleanup for {domain} failed: {dns['message']}"
+        )
+    return {
+        "provider": "vercel",
+        "project": "absent" if response.status_code == 404 else "deleted",
+        "domain": domain_status,
+        "dns": dns,
+    }

@@ -16,6 +16,7 @@ from django_json_widget.widgets import JSONEditorWidget
 from .middleware import ADMIN_TENANT_SESSION_KEY
 from .models import DeploymentLog, TenantSite
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
+from .services.tenant_cleanup import delete_tenant_resources
 from .theme import default_admin_theme, normalized_admin_theme
 
 COLOR_PATTERN = re.compile(r"^(#[0-9a-f]{3,8}|rgba?\([\d\s,.%]+\))$", re.IGNORECASE)
@@ -339,7 +340,18 @@ class TenantSiteAdmin(admin.ModelAdmin):
             )
         request.session[ADMIN_TENANT_SESSION_KEY] = tenant.tenant_key
         self.message_user(request, f"Now managing CMS content for {tenant.name}.")
-        return HttpResponseRedirect(reverse("admin:cms_page_changelist"))
+        return HttpResponseRedirect(reverse("admin:index"))
+
+    def delete_model(self, request, obj):
+        """Delete all tenant-owned infrastructure before the control-plane row."""
+        delete_tenant_resources(obj)
+        if request.session.get(ADMIN_TENANT_SESSION_KEY) == obj.tenant_key:
+            del request.session[ADMIN_TENANT_SESSION_KEY]
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        for tenant in queryset:
+            self.delete_model(request, tenant)
 
     def redeploy_admin_frontend(self, request, object_id):
         tenant = self.get_object(request, object_id)
