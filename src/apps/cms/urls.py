@@ -16,6 +16,7 @@ from .views import (
     PageViewSet,
     PostViewSet,
     PublicModuleDirectoryView,
+    RateLimitPolicyView,
     TenantAdminConfigView,
     TenantMemberViewSet,
     TenantPasswordResetConfirmView,
@@ -141,6 +142,7 @@ def canonical_resource_patterns():
 
 
 urlpatterns = [
+    path("rate-limits/", RateLimitPolicyView.as_view(), name="rate-limits"),
     path("tenant-config/", TenantAdminConfigView.as_view(), name="tenant-config"),
     path("admin/modules/", AdminModuleDirectoryView.as_view(), name="admin-modules"),
     path("public/modules/", PublicModuleDirectoryView.as_view(), name="public-modules"),

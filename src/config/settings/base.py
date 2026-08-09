@@ -14,6 +14,7 @@ env = environ.Env(
     DJANGO_ALLOWED_HOSTS=(list, []),
     DJANGO_ADMIN_URL=(str),
     CACHE_PREFIX=(str, ""),
+    SECURE_HSTS_SECONDS=(int, 31536000),
     CMS_BASE_DOMAIN=(str, "yourcms.com"),
     TENANT_DATABASE_DIR=(str, str(BASE_DIR / "tenants")),
     DATABASE_URL=(str),
@@ -157,6 +158,14 @@ SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = "DENY"
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+SECURE_CROSS_ORIGIN_OPENER_POLICY = "same-origin"
+SECURE_HSTS_SECONDS = env("SECURE_HSTS_SECONDS")
+SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+SECURE_HSTS_PRELOAD = False
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SAMESITE = "Lax"
 
 
 # User Model
@@ -235,6 +244,20 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
+    "DEFAULT_THROTTLE_CLASSES": (
+        "apps.cms.throttling.TenantClientThrottle",
+    ),
+    "EXCEPTION_HANDLER": "apps.cms.exceptions.cms_exception_handler",
+    "DEFAULT_THROTTLE_RATES": {
+        # Generous normal-use limits; the reverse proxy also blocks bursts.
+        "tenant_api": "1200/min",
+        "public_read": "600/min",
+        "public_write": "120/min",
+        "admin_mutation": "240/min",
+        "authentication": "20/min",
+        "password_recovery": "6/hour",
+        "invitation": "12/hour",
+    },
 }
 
 SIMPLE_JWT = {

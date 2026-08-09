@@ -9,6 +9,7 @@ from django.utils import timezone
 from rest_framework import filters, status, viewsets
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
+from django.utils.cache import patch_cache_control, patch_vary_headers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
@@ -50,6 +51,15 @@ from .permissions import (
     require_tenant_action,
 )
 from .workflows import run_connected_workflow
+from .throttling import (
+    AdminMutationThrottle,
+    AuthenticationThrottle,
+    InvitationThrottle,
+    PasswordRecoveryThrottle,
+    PublicReadThrottle,
+    TenantClientThrottle,
+    RATE_LIMIT_POLICIES,
+)
 from .serializers import (
     AcceptTenantInvitationSerializer,
     MediaBlockSerializer,
@@ -114,14 +124,41 @@ def contextual_resource(request, resource_path, record_slug):
 
 class TenantTokenObtainPairView(TokenObtainPairView):
     serializer_class = TenantTokenObtainPairSerializer
+    throttle_classes = [AuthenticationThrottle]
+
+
+class RateLimitPolicyView(APIView):
+    """Expose the current public API throttling contract."""
+
+    permission_classes = [AllowAny]
+    throttle_classes = [PublicReadThrottle]
+
+    def get(self, request):
+        return Response(
+            {
+                "detail": "Rate limits are enforced per tenant and user or visitor IP.",
+                "limits": RATE_LIMIT_POLICIES,
+                "rate_limited_response": {
+                    "status": 429,
+                    "code": "rate_limited",
+                    "headers": [
+                        "Retry-After",
+                        "X-RateLimit-Scope",
+                        "X-RateLimit-Limit",
+                    ],
+                },
+            }
+        )
 
 
 class TenantTokenRefreshView(TokenRefreshView):
     serializer_class = TenantTokenRefreshSerializer
+    throttle_classes = [AuthenticationThrottle]
 
 
 class AcceptTenantInvitationView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [InvitationThrottle]
 
     def post(self, request):
         serializer = AcceptTenantInvitationSerializer(
@@ -134,6 +171,7 @@ class AcceptTenantInvitationView(APIView):
 class TenantPasswordResetRequestView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PasswordRecoveryThrottle]
 
     def post(self, request):
         serializer = TenantPasswordResetRequestSerializer(
@@ -150,6 +188,7 @@ class TenantPasswordResetRequestView(APIView):
 class TenantPasswordResetConfirmView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PasswordRecoveryThrottle]
 
     def post(self, request):
         serializer = TenantPasswordResetConfirmSerializer(
@@ -168,10 +207,11 @@ class TenantAdminConfigView(APIView):
 
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PublicReadThrottle]
 
     def get(self, request):
         tenant = request.tenant
-        return Response(
+        response = Response(
             {
                 "tenant_key": tenant.tenant_key,
                 "name": tenant.name,
@@ -180,10 +220,20 @@ class TenantAdminConfigView(APIView):
                 "enabled_modules": tenant.enabled_modules,
             }
         )
+        patch_cache_control(
+            response,
+            public=True,
+            max_age=60,
+            s_maxage=300,
+            stale_while_revalidate=60,
+        )
+        patch_vary_headers(response, ("X-Tenant-Key",))
+        return response
 
 
 class AdminModuleDirectoryView(APIView):
     permission_classes = [IsTenantViewer]
+    throttle_classes = [TenantClientThrottle]
 
     def get(self, request):
         return Response(
@@ -199,6 +249,7 @@ class AdminResourceActionView(APIView):
     """Apply a resource-specific workflow transition for a tenant record."""
 
     permission_classes = [TenantAdminAPIContentPermission]
+    throttle_classes = [TenantClientThrottle, AdminMutationThrottle]
 
     def post(self, request, resource_path, slug, action):
         module_key, resource_type, _ = checked_resource(
@@ -499,9 +550,10 @@ class RecordAttachmentView(APIView):
 class PublicModuleDirectoryView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PublicReadThrottle]
 
     def get(self, request):
-        return Response(
+        response = Response(
             [
                 module_api_payload(module_key, public=True)
                 for module_key in request.tenant.enabled_modules
@@ -512,6 +564,15 @@ class PublicModuleDirectoryView(APIView):
                 )
             ]
         )
+        patch_cache_control(
+            response,
+            public=True,
+            max_age=60,
+            s_maxage=300,
+            stale_while_revalidate=60,
+        )
+        patch_vary_headers(response, ("X-Tenant-Key",))
+        return response
 
 
 class TenantMemberViewSet(viewsets.ModelViewSet):
@@ -593,6 +654,33 @@ class TenantModelViewSet(viewsets.ModelViewSet):
     ordering_fields = ["created_at", "updated_at"]
     required_module = None
     resource_path = None
+
+    def get_throttles(self):
+        if self.request.method in {"GET", "HEAD", "OPTIONS"} and not (
+            self.request.user and self.request.user.is_authenticated
+        ):
+            return [PublicReadThrottle()]
+        throttles = [TenantClientThrottle()]
+        if self.request.method not in {"GET", "HEAD", "OPTIONS"}:
+            throttles.append(AdminMutationThrottle())
+        return throttles
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if (
+            request.method in {"GET", "HEAD", "OPTIONS"}
+            and not (request.user and request.user.is_authenticated)
+            and response.status_code == 200
+        ):
+            patch_cache_control(
+                response,
+                public=True,
+                max_age=60,
+                s_maxage=300,
+                stale_while_revalidate=60,
+            )
+            patch_vary_headers(response, ("X-Tenant-Key",))
+        return response
 
     def get_permissions(self):
         self.permission_action = (

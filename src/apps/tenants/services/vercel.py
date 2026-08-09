@@ -26,6 +26,30 @@ def _team_params(**extra):
     return params
 
 
+def _github_repository_id():
+    """Return the GitHub numeric ID accepted by Vercel's gitSource API."""
+    repository_id = str(settings.ADMIN_PANEL_REPOSITORY).strip()
+    if not repository_id.isdecimal():
+        raise VercelConfigurationError(
+            "ADMIN_PANEL_REPOSITORY must be the numeric GitHub repository ID "
+            "for the tenant-admin source repository, not its URL or owner/name. "
+            "For phuyalgaurav/bilzing-cms-admin, set it to 1326453179."
+        )
+    return repository_id
+
+
+def _git_source_error(response):
+    detail = response.text[:500]
+    if response.status_code == 400 and "incorrect_git_source_info" in detail:
+        return (
+            "Vercel cannot access the configured GitHub repository. Confirm that "
+            "ADMIN_PANEL_REPOSITORY is its numeric GitHub ID and that the Vercel "
+            "GitHub App installed for the VERCEL_TEAM_ID has access to that "
+            "repository."
+        )
+    return f"Vercel deployment failed ({response.status_code}): {detail}"
+
+
 def _ensure_project(project_name):
     response = requests.get(
         f"{API_ROOT}/v9/projects/{project_name}",
@@ -85,6 +109,7 @@ def deploy_tenant_admin_to_vercel(
         raise VercelConfigurationError(
             "VERCEL_TOKEN and ADMIN_PANEL_REPOSITORY are required"
         )
+    repository_id = _github_repository_id()
     project_name = f"{settings.VERCEL_PROJECT_PREFIX}-{tenant_key}"[:100]
     project = _ensure_project(project_name)
     project_id = project.get("id") or project_name
@@ -113,7 +138,7 @@ def deploy_tenant_admin_to_vercel(
             "project": project_id,
             "gitSource": {
                 "type": "github",
-                "repoId": settings.ADMIN_PANEL_REPOSITORY,
+                "repoId": repository_id,
                 "ref": "refs/heads/main",
             },
             "meta": {"tenantKey": tenant_key},
@@ -121,10 +146,7 @@ def deploy_tenant_admin_to_vercel(
         timeout=30,
     )
     if not response.ok:
-        detail = response.text[:500]
-        raise VercelConfigurationError(
-            f"Vercel deployment failed ({response.status_code}): {detail}"
-        )
+        raise VercelConfigurationError(_git_source_error(response))
     data = response.json()
     url = data.get("url")
     if not url:

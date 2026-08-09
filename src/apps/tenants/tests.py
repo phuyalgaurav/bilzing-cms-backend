@@ -169,6 +169,31 @@ class ModuleConfigurationTests(TestCase):
     ADMIN_PANEL_REPOSITORY="123456789",
 )
 class VercelServiceTests(SimpleTestCase):
+    @override_settings(ADMIN_PANEL_REPOSITORY="phuyalgaurav/bilzing-cms-admin")
+    @patch("apps.tenants.services.vercel.requests.post")
+    @patch("apps.tenants.services.vercel.requests.get")
+    def test_rejects_a_repository_slug_before_provisioning(self, get, post):
+        from .services.vercel import (
+            VercelConfigurationError,
+            deploy_tenant_admin_to_vercel,
+        )
+
+        with self.assertRaisesMessage(
+            VercelConfigurationError,
+            "must be the numeric GitHub repository ID",
+        ):
+            deploy_tenant_admin_to_vercel(
+                "acme",
+                "https://api.example.com",
+                {},
+                "general_business",
+                BASE_MODULES,
+                "acme.example.com",
+            )
+
+        get.assert_not_called()
+        post.assert_not_called()
+
     @patch("apps.tenants.services.vercel.requests.post")
     @patch("apps.tenants.services.vercel.requests.get")
     def test_creates_project_upserts_environment_then_deploys(self, get, post):
@@ -222,6 +247,34 @@ class VercelServiceTests(SimpleTestCase):
         deployment_call = post.call_args_list[3]
         self.assertNotIn("env", deployment_call.kwargs["json"])
         self.assertEqual(deployment_call.kwargs["json"]["project"], "prj_tenant")
+
+    @patch("apps.tenants.services.vercel.configure_tenant_domain")
+    @patch("apps.tenants.services.vercel._add_project_domain")
+    @patch("apps.tenants.services.vercel._upsert_environment")
+    @patch("apps.tenants.services.vercel._ensure_project")
+    @patch("apps.tenants.services.vercel.requests.post")
+    def test_explains_missing_vercel_github_access(self, post, *_):
+        from .services.vercel import (
+            VercelConfigurationError,
+            deploy_tenant_admin_to_vercel,
+        )
+
+        deployment = Mock(status_code=400)
+        deployment.text = '{"error":{"code":"incorrect_git_source_info"}}'
+        post.return_value = deployment
+
+        with self.assertRaisesMessage(
+            VercelConfigurationError,
+            "Vercel cannot access the configured GitHub repository",
+        ):
+            deploy_tenant_admin_to_vercel(
+                "acme",
+                "https://api.example.com",
+                {},
+                "general_business",
+                BASE_MODULES,
+                "acme.example.com",
+            )
 
 
 class LocalAdminServiceTests(SimpleTestCase):

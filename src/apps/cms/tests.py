@@ -7,7 +7,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connections
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import reverse
-from rest_framework.test import APIClient
+from rest_framework.exceptions import Throttled
+from rest_framework.test import APIClient, APIRequestFactory
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.tenants.context import tenant_context
@@ -35,6 +36,21 @@ register_tenant_database("test-tenant")
 
 
 class TenantAwareAdminTests(SimpleTestCase):
+    def test_throttled_response_includes_the_active_policy_and_retry_details(self):
+        from .exceptions import cms_exception_handler
+
+        request = APIRequestFactory().get("/api/v1/pages/")
+        request.rate_limit_scope = "public_read"
+        response = cms_exception_handler(Throttled(wait=42), {"request": request})
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.data["code"], "rate_limited")
+        self.assertEqual(response.data["rate_limit"]["scope"], "public_read")
+        self.assertEqual(response.data["rate_limit"]["rate"], "600/min")
+        self.assertEqual(response.data["rate_limit"]["retry_after_seconds"], 42)
+        self.assertEqual(response["Retry-After"], "42")
+        self.assertEqual(response["X-RateLimit-Scope"], "public_read")
+
     def test_tenant_database_models_are_registered_but_hidden_without_selection(self):
         tenant_models = (
             *RESOURCE_MODELS.values(),

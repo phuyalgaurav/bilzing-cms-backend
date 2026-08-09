@@ -196,7 +196,7 @@ These workspaces are disposable build artifacts. Developers only edit the canoni
 
 ## Production deployment behavior
 
-Production provisioning creates or reuses a Vercel project named `<VERCEL_PROJECT_PREFIX>-<tenant-key>`, using the configured `ADMIN_PANEL_REPOSITORY` GitHub repository ID and its `main` branch. It injects the same three public variables and creates a production deployment. Each tenant therefore receives an isolated Vercel project and URL while all projects share one source repository.
+Production provisioning creates or reuses a Vercel project named `<VERCEL_PROJECT_PREFIX>-<tenant-key>`, using the configured `ADMIN_PANEL_REPOSITORY` GitHub repository ID and its `main` branch. This must be the numeric GitHub ID, not a repository URL or `owner/repository` value; `phuyalgaurav/bilzing-cms-admin` is `1326453179`. The Vercel GitHub App for the team owning `VERCEL_TEAM_ID` must also have access to that repository. It injects the same three public variables and creates a production deployment. Each tenant therefore receives an isolated Vercel project and URL while all projects share one source repository.
 
 ## Acceptance criteria
 
