@@ -139,6 +139,21 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(set(MODULE_APIS), set(MODULE_CATALOG))
         self.assertTrue(all(contract.resources for contract in MODULE_APIS.values()))
 
+    def test_tenant_capabilities_exposes_the_complete_public_contract(self):
+        response = self.client.get(
+            "/api/v1/tenant-capabilities/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["tenant"]["key"], self.tenant_key)
+        self.assertEqual(payload["admin"]["url"], self.tenant.admin_frontend_url)
+        self.assertEqual(payload["endpoints"]["public_modules"], "/api/v1/public/modules/")
+        pages = next(module for module in payload["modules"] if module["key"] == "website_pages")
+        page_resource = next(resource for resource in pages["resources"] if resource["key"] == "pages")
+        self.assertTrue(page_resource["public_read"])
+        self.assertEqual(page_resource["admin_endpoint"], "/api/v1/pages/")
+
     def test_admin_module_directory_requires_tenant_member(self):
         response = self.client.get(
             "/api/v1/admin/modules/", HTTP_X_TENANT_KEY=self.tenant_key

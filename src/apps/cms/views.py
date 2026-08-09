@@ -231,6 +231,56 @@ class TenantAdminConfigView(APIView):
         return response
 
 
+class TenantCapabilitiesView(APIView):
+    """Public, tenant-specific contract for consumer frontend feature discovery."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [PublicReadThrottle]
+
+    def get(self, request):
+        tenant = request.tenant
+        response = Response(
+            {
+                "version": "v1",
+                "tenant": {
+                    "key": tenant.tenant_key,
+                    "name": tenant.name,
+                    "module_preset": tenant.module_preset,
+                    "enabled_modules": tenant.enabled_modules,
+                },
+                "admin": {
+                    "url": tenant.admin_frontend_url or None,
+                    "available": bool(tenant.admin_frontend_url),
+                },
+                "endpoints": {
+                    "tenant_config": "/api/v1/tenant-config/",
+                    "capabilities": "/api/v1/tenant-capabilities/",
+                    "public_modules": "/api/v1/public/modules/",
+                    "rate_limits": "/api/v1/rate-limits/",
+                },
+                "modules": [
+                    module_api_payload(module_key, public=True)
+                    for module_key in tenant.enabled_modules
+                    if module_key in MODULE_APIS
+                    and (
+                        MODULE_APIS[module_key].public_read
+                        or MODULE_APIS[module_key].public_create
+                    )
+                ],
+            }
+        )
+        patch_cache_control(
+            response,
+            public=True,
+            max_age=60,
+            s_maxage=300,
+            stale_while_revalidate=60,
+        )
+        patch_vary_headers(response, ("X-Tenant-Key",))
+        return response
+
+
 class AdminModuleDirectoryView(APIView):
     permission_classes = [IsTenantViewer]
     throttle_classes = [TenantClientThrottle]

@@ -27,6 +27,7 @@ Every tenant admin deployment is built from the one canonical repository describ
 | Method | Endpoint | Authentication | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/tenant-config/` | Public, tenant required | Returns the tenant name and current non-secret admin theme configuration. |
+| `GET` | `/api/v1/tenant-capabilities/` | Public, tenant required | Consumer-frontend discovery contract: enabled public modules, routes, fields, public write capability, admin location, and rate-limit endpoint. |
 
 ### Authentication
 
