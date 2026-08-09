@@ -5,10 +5,24 @@ from django.db import models
 from .models import ResourceTenantModel, TenantModel
 
 class BusinessProfile(ResourceTenantModel):
+    logo = models.URLField(blank=True)
+    cover_image = models.URLField(blank=True)
     legal_name = models.CharField(max_length=255, blank=True)
     address = models.TextField(blank=True)
     timezone = models.CharField(max_length=64, default="UTC")
-    currency = models.CharField(max_length=3, default="USD")
+    currency = models.CharField(
+        max_length=3,
+        default="USD",
+        choices=[
+            ("USD", "USD"),
+            ("NPR", "NPR"),
+            ("INR", "INR"),
+            ("EUR", "EUR"),
+            ("GBP", "GBP"),
+            ("AUD", "AUD"),
+            ("CAD", "CAD"),
+        ],
+    )
     tagline = models.CharField(max_length=255, blank=True, null=True)
     description = models.TextField(blank=True, null=True)
     email = models.EmailField(max_length=254, blank=True, null=True)
@@ -86,7 +100,10 @@ class Redirects(ResourceTenantModel):
     hit_count = models.PositiveIntegerField(default=0)
     from_path = models.CharField(max_length=255)
     to_path = models.CharField(max_length=255)
-    code = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
+    code = models.PositiveSmallIntegerField(
+        default=301,
+        choices=[(301, "301 Permanent"), (302, "302 Temporary"), (307, "307 Temporary"), (308, "308 Permanent")],
+    )
 
     class Meta:
         db_table = "cms_redirects"
@@ -134,7 +151,11 @@ class Reports(ResourceTenantModel):
 
 
 class Templates(ResourceTenantModel):
-    channel = models.CharField(max_length=24, default="email")
+    channel = models.CharField(
+        max_length=24,
+        default="email",
+        choices=[("email", "Email"), ("sms", "SMS"), ("push", "Push")],
+    )
     variables = models.JSONField(default=list, blank=True)
     name = models.CharField(max_length=255)
     subject = models.CharField(max_length=255, blank=True, null=True)
@@ -245,6 +266,8 @@ class ServiceCategories(ResourceTenantModel):
 
 
 class Products(ResourceTenantModel):
+    image = models.URLField(blank=True)
+    gallery = models.JSONField(default=list, blank=True)
     category = models.ForeignKey("cms.ProductCategories", null=True, blank=True, on_delete=models.SET_NULL, related_name="products")
     cost_price = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     barcode = models.CharField(max_length=128, blank=True)
@@ -263,6 +286,7 @@ class Products(ResourceTenantModel):
 
 
 class ProductCategories(ResourceTenantModel):
+    image = models.URLField(blank=True)
     display_order = models.PositiveIntegerField(default=0)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
@@ -298,6 +322,7 @@ class StockItems(ResourceTenantModel):
     sku = models.CharField(max_length=255, blank=True, null=True)
     quantity = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
     reorder_level = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
+    operational_status = models.CharField(max_length=255, choices=[('in_stock', 'In Stock'), ('low_stock', 'Low Stock'), ('out_of_stock', 'Out Of Stock'), ('discontinued', 'Discontinued')], blank=True, null=True)
 
     class Meta:
         db_table = "cms_stock_items"
@@ -354,6 +379,7 @@ class Orders(ResourceTenantModel):
 
 
 class PaymentMethods(ResourceTenantModel):
+    logo = models.URLField(blank=True)
     is_default = models.BooleanField(default=False)
     configuration = models.JSONField(default=dict, blank=True)
     name = models.CharField(max_length=255)
@@ -479,6 +505,7 @@ class Reviews(ResourceTenantModel):
 
 
 class Offers(ResourceTenantModel):
+    image = models.URLField(blank=True)
     code = models.CharField(max_length=64, blank=True)
     starts_at = models.DateTimeField(null=True, blank=True)
     ends_at = models.DateTimeField(null=True, blank=True)
@@ -497,8 +524,13 @@ class Offers(ResourceTenantModel):
 
 
 class MembershipPlans(ResourceTenantModel):
+    image = models.URLField(blank=True)
     benefits = models.JSONField(default=list, blank=True)
-    billing_interval = models.CharField(max_length=16, default="monthly")
+    billing_interval = models.CharField(
+        max_length=16,
+        default="monthly",
+        choices=[("daily", "Daily"), ("weekly", "Weekly"), ("monthly", "Monthly"), ("yearly", "Yearly")],
+    )
     trial_days = models.PositiveIntegerField(default=0)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
@@ -531,7 +563,11 @@ class Memberships(ResourceTenantModel):
 class Documents(ResourceTenantModel):
     file = models.FileField(upload_to="documents/%Y/%m/", blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
-    access_level = models.CharField(max_length=24, default="private")
+    access_level = models.CharField(
+        max_length=24,
+        default="private",
+        choices=[("private", "Private"), ("team", "Team"), ("public", "Public")],
+    )
     name = models.CharField(max_length=255)
     url = models.URLField(max_length=200, blank=True, null=True)
     file_type = models.CharField(max_length=255, blank=True, null=True)
@@ -559,7 +595,11 @@ class Albums(ResourceTenantModel):
 class GalleryItems(ResourceTenantModel):
     album = models.ForeignKey("cms.Albums", null=True, blank=True, on_delete=models.SET_NULL, related_name="items")
     project = models.ForeignKey("cms.Projects", null=True, blank=True, on_delete=models.SET_NULL, related_name="gallery_items")
-    media_type = models.CharField(max_length=16, default="image")
+    media_type = models.CharField(
+        max_length=16,
+        default="image",
+        choices=[("image", "Image"), ("video", "Video")],
+    )
     name = models.CharField(max_length=255)
     url = models.URLField(max_length=200, blank=True, null=True)
     alt_text = models.CharField(max_length=255, blank=True, null=True)
@@ -572,6 +612,7 @@ class GalleryItems(ResourceTenantModel):
 
 
 class Projects(ResourceTenantModel):
+    cover_image = models.URLField(blank=True)
     client = models.CharField(max_length=255, blank=True)
     completed_on = models.DateField(null=True, blank=True)
     name = models.CharField(max_length=255)
@@ -586,6 +627,7 @@ class Projects(ResourceTenantModel):
 
 
 class Locations(ResourceTenantModel):
+    image = models.URLField(blank=True)
     opening_hours = models.JSONField(default=dict, blank=True)
     is_primary = models.BooleanField(default=False)
     name = models.CharField(max_length=255)
@@ -680,8 +722,13 @@ class Invoices(ResourceTenantModel):
 
 
 class SubscriptionPlans(ResourceTenantModel):
+    image = models.URLField(blank=True)
     features = models.JSONField(default=list, blank=True)
-    billing_interval = models.CharField(max_length=16, default="monthly")
+    billing_interval = models.CharField(
+        max_length=16,
+        default="monthly",
+        choices=[("daily", "Daily"), ("weekly", "Weekly"), ("monthly", "Monthly"), ("yearly", "Yearly")],
+    )
     trial_days = models.PositiveIntegerField(default=0)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
@@ -712,6 +759,7 @@ class RecurringSubscriptions(ResourceTenantModel):
 
 
 class Events(ResourceTenantModel):
+    image = models.URLField(blank=True)
     starts_at = models.DateTimeField(null=True, blank=True)
     ends_at = models.DateTimeField(null=True, blank=True)
     capacity = models.PositiveIntegerField(null=True, blank=True)
@@ -796,6 +844,7 @@ class Treatments(ResourceTenantModel):
     treatment = models.CharField(max_length=255)
     date = models.DateField(blank=True, null=True)
     notes = models.TextField(blank=True, null=True)
+    operational_status = models.CharField(max_length=255, choices=[('planned', 'Planned'), ('in_progress', 'In Progress'), ('completed', 'Completed'), ('cancelled', 'Cancelled')], blank=True, null=True)
 
     class Meta:
         db_table = "cms_treatments"
@@ -804,6 +853,7 @@ class Treatments(ResourceTenantModel):
 
 
 class Rooms(ResourceTenantModel):
+    image = models.URLField(blank=True)
     room_type_record = models.ForeignKey("cms.RoomTypes", null=True, blank=True, on_delete=models.SET_NULL, related_name="rooms")
     rate = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     facilities = models.JSONField(default=list, blank=True)
@@ -819,6 +869,7 @@ class Rooms(ResourceTenantModel):
 
 
 class RoomTypes(ResourceTenantModel):
+    image = models.URLField(blank=True)
     base_rate = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     facilities = models.JSONField(default=list, blank=True)
     name = models.CharField(max_length=255)
@@ -832,6 +883,7 @@ class RoomTypes(ResourceTenantModel):
 
 
 class Programs(ResourceTenantModel):
+    image = models.URLField(blank=True)
     duration_months = models.PositiveIntegerField(null=True, blank=True)
     capacity = models.PositiveIntegerField(null=True, blank=True)
     name = models.CharField(max_length=255)
@@ -908,6 +960,7 @@ class Cases(ResourceTenantModel):
 
 
 class MenuSections(ResourceTenantModel):
+    image = models.URLField(blank=True)
     display_order = models.PositiveIntegerField(default=0)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
@@ -920,6 +973,7 @@ class MenuSections(ResourceTenantModel):
 
 
 class MenuItems(ResourceTenantModel):
+    image = models.URLField(blank=True)
     section_record = models.ForeignKey("cms.MenuSections", null=True, blank=True, on_delete=models.SET_NULL, related_name="items")
     dietary_tags = models.JSONField(default=list, blank=True)
     is_available = models.BooleanField(default=True)
@@ -936,10 +990,16 @@ class MenuItems(ResourceTenantModel):
 
 
 class Properties(ResourceTenantModel):
+    featured_image = models.URLField(blank=True)
+    gallery = models.JSONField(default=list, blank=True)
     bedrooms = models.PositiveIntegerField(null=True, blank=True)
     bathrooms = models.PositiveIntegerField(null=True, blank=True)
     area_sq_m = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
-    listing_type = models.CharField(max_length=24, default="sale")
+    listing_type = models.CharField(
+        max_length=24,
+        default="sale",
+        choices=[("sale", "For sale"), ("rent", "For rent")],
+    )
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
     price = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)

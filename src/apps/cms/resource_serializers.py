@@ -4,6 +4,7 @@ from django.utils import timezone
 from django.db import transaction
 from decimal import Decimal
 import json
+from uuid import uuid4
 from rest_framework import serializers
 
 from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
@@ -17,7 +18,13 @@ from .resource_models import (
 )
 
 class ResourceSerializerMixin:
-    """Shared compatibility and publishing rules for concrete serializers."""
+    """Shared publishing and relation rules for concrete serializers."""
+
+    automatic_references = {
+        Orders: ("order_number", "ORD"),
+        Invoices: ("invoice_number", "INV"),
+        Registrations: ("ticket_code", "TKT"),
+    }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -29,10 +36,6 @@ class ResourceSerializerMixin:
 
     def to_internal_value(self, incoming):
         payload = incoming.copy() if hasattr(incoming, "copy") else dict(incoming)
-        nested = payload.pop("data", None)
-        if isinstance(nested, dict):
-            for key, value in nested.items():
-                payload.setdefault(key, value)
         if "name" in self.fields and not payload.get("name") and payload.get("title"):
             payload["name"] = payload["title"]
         # Multipart requests encode JSON and nested serializer values as text.
@@ -62,6 +65,14 @@ class ResourceSerializerMixin:
         if attrs.get("status") == model.STATUS_PUBLISHED and not attrs.get("published_at"):
             attrs["published_at"] = timezone.now()
         return attrs
+
+    def create(self, validated_data):
+        reference = self.automatic_references.get(self.Meta.model)
+        if reference:
+            field_name, prefix = reference
+            if not validated_data.get(field_name):
+                validated_data[field_name] = f"{prefix}-{uuid4().hex[:12].upper()}"
+        return super().create(validated_data)
 
 class BusinessProfileSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:

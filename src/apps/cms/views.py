@@ -1,8 +1,12 @@
-from uuid import uuid4
+import csv
+import json
+from io import StringIO
 
+from django.http import HttpResponse
+from django.utils.text import slugify
 from django.db import transaction
 from django.utils import timezone
-from rest_framework import filters, mixins, status, viewsets
+from rest_framework import filters, status, viewsets
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -11,7 +15,19 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.tenants.modules import MODULE_CATALOG
 
-from .models import MediaBlock, Navigation, Page, Post, TenantMember
+from .audit import record_activity
+from .models import (
+    CmsRecordActivity,
+    CmsRecordAttachment,
+    CmsRecordNote,
+    CmsRecordTag,
+    CmsTag,
+    MediaBlock,
+    Navigation,
+    Page,
+    Post,
+    TenantMember,
+)
 from .resource_models import (
     AttendanceRecords,
     DocumentVersions,
@@ -22,14 +38,18 @@ from .module_api import (
     CANONICAL_RESOURCE_PATHS,
     MODULE_APIS,
     module_api_payload,
+    resource_transition_timestamp,
     resource_workflow,
 )
 from .permissions import (
     IsTenantAdmin,
     IsTenantViewer,
+    PublicReadOrResourceAction,
     TenantAdminAPIContentPermission,
     TenantContentPermission,
+    require_tenant_action,
 )
+from .workflows import run_connected_workflow
 from .serializers import (
     AcceptTenantInvitationSerializer,
     MediaBlockSerializer,
@@ -41,6 +61,10 @@ from .serializers import (
     TenantPasswordResetRequestSerializer,
     TenantTokenObtainPairSerializer,
     TenantTokenRefreshSerializer,
+    CmsRecordActivitySerializer,
+    CmsRecordAttachmentSerializer,
+    CmsRecordNoteSerializer,
+    CmsRecordTagSerializer,
 )
 from .resource_serializers import resource_serializer
 from .resource_serializers import (
@@ -70,6 +94,22 @@ def checked_resource(
     if capability and resource_type not in getattr(contract, capability):
         raise NotFound("This resource is not available to the public site.")
     return module_key, resource_type, contract
+
+
+def contextual_resource(request, resource_path, record_slug):
+    """Resolve an enabled concrete module record for shared staff tooling."""
+
+    try:
+        module_key, resource_type = CANONICAL_RESOURCE_PATHS[resource_path]
+        model = resource_model(module_key, resource_type)
+    except (KeyError, ValueError) as exc:
+        raise NotFound("Shared record tools are not available for this resource.") from exc
+    enabled_module_contract(request, module_key)
+    try:
+        record = model.objects.get(slug=record_slug)
+    except model.DoesNotExist as exc:
+        raise NotFound("The resource record does not exist.") from exc
+    return record
 
 
 class TenantTokenObtainPairView(TokenObtainPairView):
@@ -148,7 +188,7 @@ class AdminModuleDirectoryView(APIView):
     def get(self, request):
         return Response(
             [
-                module_api_payload(module_key)
+                module_api_payload(module_key, request=request)
                 for module_key in request.tenant.enabled_modules
                 if module_key in MODULE_APIS
             ]
@@ -169,6 +209,12 @@ class AdminResourceActionView(APIView):
             instance = model.objects.get(slug=slug)
         except model.DoesNotExist as exc:
             raise NotFound("The resource record does not exist.") from exc
+        require_tenant_action(
+            request,
+            resource_path,
+            "workflow" if action.startswith("set-") else "publish",
+        )
+        workflow_target = None
         if action == "publish":
             instance.status = model.STATUS_PUBLISHED
             instance.published_at = timezone.now()
@@ -184,10 +230,270 @@ class AdminResourceActionView(APIView):
             if not hasattr(instance, "operational_status"):
                 raise ValidationError({"action": "This resource has no operational workflow."})
             instance.operational_status = target
+            workflow_target = target
+            timestamp_field = resource_transition_timestamp(
+                module_key, resource_type, target
+            )
+            if timestamp_field and not getattr(instance, timestamp_field):
+                setattr(instance, timestamp_field, timezone.now())
         else:
             raise NotFound("This resource action is not available.")
         instance.save()
+        if workflow_target:
+            run_connected_workflow(resource_path, instance, workflow_target, request)
+        record_activity(request, resource_path, instance, action)
         return Response(resource_serializer(module_key, resource_type)(instance).data)
+
+
+def bulk_resource(request, resource_path):
+    module_key, resource_type, _ = checked_resource(request, resource_path=resource_path)
+    return module_key, resource_type, resource_model(module_key, resource_type)
+
+
+class AdminResourceBulkView(APIView):
+    """Apply one safe shared bulk action to selected concrete module records."""
+
+    permission_classes = [TenantAdminAPIContentPermission]
+
+    def post(self, request, resource_path):
+        module_key, resource_type, model = bulk_resource(request, resource_path)
+        action = str(request.data.get("action", ""))
+        require_tenant_action(
+            request,
+            resource_path,
+            "workflow" if action.startswith("set-") else "bulk",
+        )
+        slugs = request.data.get("slugs", [])
+        if not isinstance(slugs, list) or not slugs:
+            raise ValidationError({"slugs": "Select at least one record."})
+        records = list(model.objects.filter(slug__in=slugs))
+        if len(records) != len(set(slugs)):
+            raise ValidationError({"slugs": "One or more selected records do not exist."})
+        if action == "delete":
+            for record in records:
+                record_activity(request, resource_path, record, "deleted_bulk")
+            model.objects.filter(slug__in=slugs).delete()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        for record in records:
+            workflow_target = None
+            if action == "publish":
+                record.status = model.STATUS_PUBLISHED
+                record.published_at = timezone.now()
+            elif action == "unpublish":
+                record.status = model.STATUS_DRAFT
+            elif action == "archive":
+                record.status = model.STATUS_ARCHIVED
+            elif action.startswith("set-") and hasattr(record, "operational_status"):
+                target = action.removeprefix("set-")
+                allowed = {value for value, _ in resource_workflow(module_key, resource_type)}
+                if target not in allowed:
+                    raise ValidationError({"action": "This workflow transition is not valid."})
+                record.operational_status = target
+                workflow_target = target
+                timestamp_field = resource_transition_timestamp(
+                    module_key, resource_type, target
+                )
+                if timestamp_field and not getattr(record, timestamp_field):
+                    setattr(record, timestamp_field, timezone.now())
+            else:
+                raise ValidationError({"action": "This bulk action is not available."})
+            record.save()
+            if workflow_target:
+                run_connected_workflow(resource_path, record, workflow_target, request)
+            record_activity(request, resource_path, record, f"bulk_{action}")
+        return Response(resource_serializer(module_key, resource_type)(records, many=True).data)
+
+
+class AdminResourceExportView(APIView):
+    permission_classes = [TenantAdminAPIContentPermission]
+
+    def get(self, request, resource_path):
+        require_tenant_action(request, resource_path, "export")
+        _, _, model = bulk_resource(request, resource_path)
+        requested_slugs = request.query_params.getlist("slug")
+        queryset = model.objects.all()
+        if requested_slugs:
+            queryset = queryset.filter(slug__in=requested_slugs)
+        field_names = [
+            field.name
+            for field in model._meta.fields
+            if field.name not in {"id", "created_at", "updated_at"}
+        ]
+        stream = StringIO()
+        writer = csv.DictWriter(stream, fieldnames=field_names)
+        writer.writeheader()
+        for record in queryset:
+            row = {}
+            for field_name in field_names:
+                value = getattr(record, field_name)
+                if hasattr(value, "pk"):
+                    value = value.pk
+                elif isinstance(value, (dict, list)):
+                    value = json.dumps(value)
+                row[field_name] = value if value is not None else ""
+            writer.writerow(row)
+        response = HttpResponse(stream.getvalue(), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = f'attachment; filename="{resource_path}.csv"'
+        return response
+
+
+class AdminResourceImportView(APIView):
+    permission_classes = [TenantAdminAPIContentPermission]
+
+    def post(self, request, resource_path):
+        require_tenant_action(request, resource_path, "import")
+        module_key, resource_type, _ = bulk_resource(request, resource_path)
+        upload = request.FILES.get("file")
+        if not upload:
+            raise ValidationError({"file": "Upload a CSV file."})
+        try:
+            rows = list(csv.DictReader(upload.read().decode("utf-8-sig").splitlines()))
+        except UnicodeDecodeError as exc:
+            raise ValidationError({"file": "CSV files must be UTF-8 encoded."}) from exc
+        if not rows:
+            raise ValidationError({"file": "The CSV file has no data rows."})
+        created = []
+        errors = {}
+        with transaction.atomic():
+            for row_number, row in enumerate(rows, start=2):
+                payload = {key: value for key, value in row.items() if value not in (None, "")}
+                serializer = resource_serializer(module_key, resource_type)(
+                    data=payload, context={"request": request}
+                )
+                if not serializer.is_valid():
+                    errors[row_number] = serializer.errors
+                    continue
+                created.append(serializer.save())
+            if errors:
+                transaction.set_rollback(True)
+                raise ValidationError({"rows": errors})
+        for record in created:
+            record_activity(request, resource_path, record, "imported")
+        return Response(
+            resource_serializer(module_key, resource_type)(created, many=True).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class RecordContextView(APIView):
+    """Read the reusable staff context attached to a concrete module record."""
+
+    permission_classes = [TenantAdminAPIContentPermission]
+
+    def get(self, request, resource_path, slug):
+        require_tenant_action(request, resource_path, "view")
+        record = contextual_resource(request, resource_path, slug)
+        lookup = {"resource_path": resource_path, "record_slug": record.slug}
+        return Response(
+            {
+                "tags": CmsRecordTagSerializer(
+                    CmsRecordTag.objects.filter(**lookup).select_related("tag"), many=True
+                ).data,
+                "notes": CmsRecordNoteSerializer(
+                    CmsRecordNote.objects.filter(**lookup), many=True
+                ).data,
+                "attachments": CmsRecordAttachmentSerializer(
+                    CmsRecordAttachment.objects.filter(**lookup), many=True
+                ).data,
+                "activity": CmsRecordActivitySerializer(
+                    CmsRecordActivity.objects.filter(**lookup), many=True
+                ).data,
+            }
+        )
+
+
+class RecordTagView(APIView):
+    permission_classes = [TenantAdminAPIContentPermission]
+
+    def post(self, request, resource_path, slug):
+        require_tenant_action(request, resource_path, "edit")
+        record = contextual_resource(request, resource_path, slug)
+        name = str(request.data.get("name", "")).strip()
+        if not name:
+            raise ValidationError({"name": "Provide a tag name."})
+        tag_slug = slugify(name)
+        if not tag_slug:
+            raise ValidationError({"name": "Provide a valid tag name."})
+        tag, _ = CmsTag.objects.get_or_create(
+            slug=tag_slug,
+            defaults={"name": name, "color": str(request.data.get("color", ""))},
+        )
+        assignment, _ = CmsRecordTag.objects.get_or_create(
+            resource_path=resource_path,
+            record_slug=record.slug,
+            tag=tag,
+        )
+        record_activity(request, resource_path, record, "tagged", {"tag": tag.name})
+        return Response(CmsRecordTagSerializer(assignment).data, status=status.HTTP_201_CREATED)
+
+    def delete(self, request, resource_path, slug, tag_slug):
+        require_tenant_action(request, resource_path, "edit")
+        record = contextual_resource(request, resource_path, slug)
+        deleted, _ = CmsRecordTag.objects.filter(
+            resource_path=resource_path,
+            record_slug=record.slug,
+            tag__slug=tag_slug,
+        ).delete()
+        if not deleted:
+            raise NotFound("The tag is not attached to this record.")
+        record_activity(request, resource_path, record, "tag_removed", {"tag": tag_slug})
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class RecordNoteView(APIView):
+    permission_classes = [TenantAdminAPIContentPermission]
+
+    def post(self, request, resource_path, slug):
+        require_tenant_action(request, resource_path, "edit")
+        record = contextual_resource(request, resource_path, slug)
+        serializer = CmsRecordNoteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        note = serializer.save(
+            resource_path=resource_path,
+            record_slug=record.slug,
+            author_email=request.user.email,
+        )
+        record_activity(request, resource_path, record, "note_added")
+        return Response(CmsRecordNoteSerializer(note).data, status=status.HTTP_201_CREATED)
+
+
+class RecordAttachmentView(APIView):
+    permission_classes = [TenantAdminAPIContentPermission]
+
+    def post(self, request, resource_path, slug):
+        require_tenant_action(request, resource_path, "edit")
+        record = contextual_resource(request, resource_path, slug)
+        serializer = CmsRecordAttachmentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        attachment = serializer.save(
+            resource_path=resource_path,
+            record_slug=record.slug,
+            uploaded_by_email=request.user.email,
+        )
+        record_activity(request, resource_path, record, "attachment_added", {"title": attachment.title})
+        return Response(
+            CmsRecordAttachmentSerializer(attachment).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def delete(self, request, resource_path, slug, attachment_id):
+        require_tenant_action(request, resource_path, "edit")
+        record = contextual_resource(request, resource_path, slug)
+        try:
+            attachment = CmsRecordAttachment.objects.get(
+                pk=attachment_id,
+                resource_path=resource_path,
+                record_slug=record.slug,
+            )
+        except CmsRecordAttachment.DoesNotExist as exc:
+            raise NotFound("The attachment does not exist.") from exc
+        stored_file = attachment.file
+        attachment.delete()
+        if stored_file:
+            stored_file.delete(save=False)
+        record_activity(request, resource_path, record, "attachment_removed")
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class PublicModuleDirectoryView(APIView):
@@ -205,93 +511,6 @@ class PublicModuleDirectoryView(APIView):
                     or MODULE_APIS[module_key].public_create
                 )
             ]
-        )
-
-
-class LegacyAdminResourceViewSet(viewsets.ModelViewSet):
-    permission_classes = [TenantAdminAPIContentPermission]
-    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ["title", "slug"]
-    ordering_fields = ["title", "sort_order", "created_at", "updated_at"]
-    lookup_field = "slug"
-
-    def resource_identity(self):
-        module_key, resource_type, _ = checked_resource(
-            self.request,
-            self.kwargs.get("module_key"),
-            self.kwargs.get("resource_type"),
-            resource_path=self.kwargs.get("resource_path"),
-        )
-        return module_key, resource_type
-
-    def get_serializer_class(self):
-        return resource_serializer(*self.resource_identity())
-
-    def get_queryset(self):
-        return resource_model(*self.resource_identity()).objects.all()
-
-    def perform_create(self, serializer):
-        serializer.save()
-
-
-class LegacyPublicResourceViewSet(
-    mixins.ListModelMixin,
-    mixins.RetrieveModelMixin,
-    mixins.CreateModelMixin,
-    viewsets.GenericViewSet,
-):
-    authentication_classes = []
-    permission_classes = [AllowAny]
-    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ["title", "slug"]
-    ordering_fields = ["title", "sort_order", "created_at", "updated_at"]
-    lookup_field = "slug"
-
-    def get_serializer_class(self):
-        module_key, resource_type, _ = checked_resource(
-            self.request,
-            self.kwargs.get("module_key"),
-            self.kwargs.get("resource_type"),
-            "public_create" if self.action == "create" else "public_read",
-            resource_path=self.kwargs.get("resource_path"),
-        )
-        return resource_serializer(module_key, resource_type)
-
-    def get_queryset(self):
-        module_key, resource_type, _ = checked_resource(
-            self.request,
-            self.kwargs.get("module_key"),
-            self.kwargs.get("resource_type"),
-            "public_read",
-            resource_path=self.kwargs.get("resource_path"),
-        )
-        model = resource_model(module_key, resource_type)
-        return model.objects.filter(
-            status=model.STATUS_PUBLISHED,
-            visibility=model.VISIBILITY_PUBLIC,
-        )
-
-    def create(self, request, *args, **kwargs):
-        checked_resource(
-            request,
-            kwargs.get("module_key"),
-            kwargs.get("resource_type"),
-            "public_create",
-            resource_path=kwargs.get("resource_path"),
-        )
-        return super().create(request, *args, **kwargs)
-
-    def perform_create(self, serializer):
-        module_key, resource_type, _ = checked_resource(
-            self.request,
-            self.kwargs.get("module_key"),
-            self.kwargs.get("resource_type"),
-            resource_path=self.kwargs.get("resource_path"),
-        )
-        serializer.save(
-            slug=f"submission-{uuid4().hex}",
-            status=resource_model(module_key, resource_type).STATUS_DRAFT,
-            visibility=resource_model(module_key, resource_type).VISIBILITY_PRIVATE,
         )
 
 
@@ -369,10 +588,23 @@ class AttendanceRecordsViewSet(AdminSupportViewSet):
 
 
 class TenantModelViewSet(viewsets.ModelViewSet):
-    permission_classes = [TenantContentPermission]
+    permission_classes = [PublicReadOrResourceAction]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     ordering_fields = ["created_at", "updated_at"]
     required_module = None
+    resource_path = None
+
+    def get_permissions(self):
+        self.permission_action = (
+            "view"
+            if self.request.method in {"GET", "HEAD", "OPTIONS"}
+            else "delete"
+            if self.request.method == "DELETE"
+            else "create"
+            if self.action == "create"
+            else "edit"
+        )
+        return [permission() for permission in self.permission_classes]
 
     def initial(self, request, *args, **kwargs):
         if self.required_module and not request.tenant.has_module(self.required_module):
@@ -398,6 +630,7 @@ class PageViewSet(TenantModelViewSet):
     serializer_class = PageSerializer
     search_fields = ["title", "slug", "excerpt"]
     lookup_field = "slug"
+    resource_path = "pages"
 
 
 class PostViewSet(TenantModelViewSet):
@@ -406,6 +639,7 @@ class PostViewSet(TenantModelViewSet):
     serializer_class = PostSerializer
     search_fields = ["title", "slug", "excerpt", "author_name"]
     lookup_field = "slug"
+    resource_path = "posts"
 
 
 class NavigationViewSet(TenantModelViewSet):
@@ -414,6 +648,7 @@ class NavigationViewSet(TenantModelViewSet):
     serializer_class = NavigationSerializer
     search_fields = ["name", "slug"]
     lookup_field = "slug"
+    resource_path = "navigations"
 
 
 class MediaBlockViewSet(TenantModelViewSet):
@@ -421,6 +656,7 @@ class MediaBlockViewSet(TenantModelViewSet):
     queryset = MediaBlock.objects.all()
     serializer_class = MediaBlockSerializer
     search_fields = ["title", "alt_text"]
+    resource_path = "media"
 
     def perform_destroy(self, instance):
         stored_file = instance.file

@@ -2,21 +2,37 @@
 
 from uuid import uuid4
 
-from rest_framework import filters, mixins, viewsets
+from rest_framework import filters, mixins, pagination, viewsets
 from rest_framework.exceptions import NotFound
 from rest_framework.permissions import AllowAny
 
+from .audit import record_activity
 from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
 from .resource_serializers import (BusinessProfileSerializer, SocialLinksSerializer, FormsSerializer, InquiriesSerializer, SeoSettingsSerializer, RedirectsSerializer, SchemaSerializer, AnalyticsEventsSerializer, ReportsSerializer, TemplatesSerializer, NotificationSubscriptionsSerializer, AuthorsSerializer, CategoriesSerializer, TeamMembersSerializer, DepartmentsSerializer, ServicesSerializer, ServiceCategoriesSerializer, ProductsSerializer, ProductCategoriesSerializer, VariantsSerializer, StockItemsSerializer, SuppliersSerializer, WarehousesSerializer, OrdersSerializer, PaymentMethodsSerializer, PaymentRequestsSerializer, DeliveryZonesSerializer, DeliveriesSerializer, AvailabilitySerializer, AppointmentsSerializer, CustomersSerializer, ReviewsSerializer, OffersSerializer, MembershipPlansSerializer, MembershipsSerializer, DocumentsSerializer, AlbumsSerializer, GalleryItemsSerializer, ProjectsSerializer, LocationsSerializer, LeadsSerializer, PipelinesSerializer, QuoteRequestsSerializer, QuotationsSerializer, InvoicesSerializer, SubscriptionPlansSerializer, RecurringSubscriptionsSerializer, EventsSerializer, RegistrationsSerializer, FaqsSerializer, FaqCategoriesSerializer, PatientsSerializer, TreatmentsSerializer, RoomsSerializer, RoomTypesSerializer, ProgramsSerializer, ApplicationsSerializer, StudentsSerializer, ClassesSerializer, CasesSerializer, MenuSectionsSerializer, MenuItemsSerializer, PropertiesSerializer, PropertyInquiriesSerializer)
-from .permissions import TenantAdminAPIContentPermission
-from .module_api import MODULE_APIS
+from .permissions import HasResourceAction, TenantAdminAPIContentPermission
+from .module_api import MODULE_APIS, canonical_resource_path
+
+
+class AdminPageNumberPagination(pagination.PageNumberPagination):
+    """Pagination for concrete tenant-admin resource collections."""
+
+    page_size = 25
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+    def paginate_queryset(self, queryset, request, view=None):
+        if "page" not in request.query_params:
+            return None
+        return super().paginate_queryset(queryset, request, view)
 
 class AdminResourceViewSet(viewsets.ModelViewSet):
-    permission_classes = [TenantAdminAPIContentPermission]
+    permission_classes = [HasResourceAction]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     ordering_fields = ["title", "slug", "status", "created_at", "updated_at"]
+    ordering = ["-updated_at"]
     search_fields = ["title", "slug"]
     lookup_field = "slug"
+    pagination_class = AdminPageNumberPagination
 
     def filter_queryset(self, queryset):
         searchable_types = ("CharField", "TextField", "EmailField")
@@ -36,12 +52,46 @@ class AdminResourceViewSet(viewsets.ModelViewSet):
             for key in allowed_filters
             if key in model_fields and self.request.query_params.get(key)
         }
-        return queryset.filter(**filters_to_apply)
+        return queryset.filter(**filters_to_apply).order_by(*self.ordering)
 
     def initial(self, request, *args, **kwargs):
         if not request.tenant.has_module(self.required_module):
             raise NotFound("This module is not enabled for the tenant.")
         return super().initial(request, *args, **kwargs)
+
+    def get_permissions(self):
+        self.permission_action = (
+            "view"
+            if self.request.method in {"GET", "HEAD", "OPTIONS"}
+            else "delete"
+            if self.request.method == "DELETE"
+            else "create"
+            if self.action == "create"
+            else "edit"
+        )
+        return [permission() for permission in self.permission_classes]
+
+    @property
+    def canonical_path(self):
+        return canonical_resource_path(self.required_module, self.resource_type)
+
+    def perform_create(self, serializer):
+        instance = serializer.save()
+        record_activity(self.request, self.canonical_path, instance, "created")
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        changes = {
+            key: {"from": getattr(instance, key, None), "to": value}
+            for key, value in serializer.validated_data.items()
+            if getattr(instance, key, None) != value
+        }
+        instance = serializer.save()
+        record_activity(self.request, self.canonical_path, instance, "updated", changes)
+
+    def perform_destroy(self, instance):
+        record_activity(self.request, self.canonical_path, instance, "deleted")
+        super().perform_destroy(instance)
 
 class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin, viewsets.GenericViewSet):
     authentication_classes = []
