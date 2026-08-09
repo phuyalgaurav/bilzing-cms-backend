@@ -249,6 +249,69 @@ class VercelServiceTests(SimpleTestCase):
         self.assertEqual(deployment_call.kwargs["json"]["project"], "prj_tenant")
 
     @patch("apps.tenants.services.vercel.configure_tenant_domain")
+    @patch("apps.tenants.services.vercel.requests.post")
+    @patch("apps.tenants.services.vercel.requests.get")
+    def test_uses_the_cloudflare_custom_domain_as_the_tenant_url(
+        self, get, post, configure_dns
+    ):
+        from .services.vercel import deploy_tenant_admin_to_vercel
+
+        configure_dns.return_value = {"status": "created", "zone": "example.com"}
+        existing_project = Mock(status_code=200)
+        existing_project.json.return_value = {"id": "prj_tenant"}
+        environment = Mock(status_code=200)
+        domain = Mock(status_code=201)
+        domain.content = b"{}"
+        domain.json.return_value = {}
+        deployment = Mock(status_code=200)
+        deployment.json.return_value = {"id": "dpl_1", "url": "cms-acme.vercel.app"}
+        get.return_value = existing_project
+        post.side_effect = [environment, domain, deployment]
+
+        result = deploy_tenant_admin_to_vercel(
+            "acme",
+            "https://api.example.com",
+            {},
+            "general_business",
+            BASE_MODULES,
+            "admin.example.com",
+        )
+
+        self.assertEqual(result["url"], "https://admin.example.com")
+        self.assertEqual(result["deployment_url"], "https://cms-acme.vercel.app")
+        self.assertEqual(result["domain"], "admin.example.com")
+
+    @patch("apps.tenants.services.vercel.configure_tenant_domain")
+    @patch("apps.tenants.services.vercel.requests.post")
+    @patch("apps.tenants.services.vercel.requests.get")
+    def test_fails_before_deploying_when_cloudflare_dns_fails(
+        self, get, post, configure_dns
+    ):
+        from .services.vercel import (
+            VercelConfigurationError,
+            deploy_tenant_admin_to_vercel,
+        )
+
+        existing_project = Mock(status_code=200)
+        existing_project.json.return_value = {"id": "prj_tenant"}
+        environment = Mock(status_code=200)
+        get.return_value = existing_project
+        post.return_value = environment
+        configure_dns.return_value = {"status": "error", "message": "zone unavailable"}
+
+        with self.assertRaisesMessage(VercelConfigurationError, "zone unavailable"):
+            deploy_tenant_admin_to_vercel(
+                "acme",
+                "https://api.example.com",
+                {},
+                "general_business",
+                BASE_MODULES,
+                "admin.example.com",
+            )
+
+        self.assertEqual(post.call_count, 1)
+
+    @patch("apps.tenants.services.vercel.configure_tenant_domain")
     @patch("apps.tenants.services.vercel._add_project_domain")
     @patch("apps.tenants.services.vercel._upsert_environment")
     @patch("apps.tenants.services.vercel._ensure_project")
@@ -260,6 +323,7 @@ class VercelServiceTests(SimpleTestCase):
         )
 
         deployment = Mock(status_code=400)
+        deployment.ok = False
         deployment.text = '{"error":{"code":"incorrect_git_source_info"}}'
         post.return_value = deployment
 

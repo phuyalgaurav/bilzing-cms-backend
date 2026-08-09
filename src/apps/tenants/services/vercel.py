@@ -100,6 +100,7 @@ def _add_project_domain(project_id, domain):
     # Vercel returns a conflict if the domain is already attached to this project.
     if response.status_code not in (200, 201, 409):
         response.raise_for_status()
+    return response.json() if response.content else {}
 
 
 def deploy_tenant_admin_to_vercel(
@@ -127,8 +128,12 @@ def deploy_tenant_admin_to_vercel(
             ),
         },
     )
+    dns = configure_tenant_domain(domain)
+    if dns["status"] == "error":
+        raise VercelConfigurationError(
+            f"Cloudflare DNS setup for {domain} failed: {dns['message']}"
+        )
     _add_project_domain(project_id, domain)
-    configure_tenant_domain(domain)
     response = requests.post(
         f"{API_ROOT}/v13/deployments",
         headers=_headers(),
@@ -148,12 +153,24 @@ def deploy_tenant_admin_to_vercel(
     if not response.ok:
         raise VercelConfigurationError(_git_source_error(response))
     data = response.json()
-    url = data.get("url")
-    if not url:
+    deployment_url = data.get("url")
+    if not deployment_url:
         raise RuntimeError("Vercel response did not contain a deployment URL")
-    if not url.startswith(("http://", "https://")):
-        url = f"https://{url}"
-    return {"url": url, "id": data.get("id", ""), "raw": data}
+    if not deployment_url.startswith(("http://", "https://")):
+        deployment_url = f"https://{deployment_url}"
+
+    # The generated Vercel URL is an implementation detail. Once the managed
+    # Cloudflare record exists, tenant links and CORS must use the branded URL.
+    custom_domain_ready = dns["status"] in {"created", "updated"}
+    url = f"https://{domain}" if custom_domain_ready else deployment_url
+    return {
+        "url": url,
+        "deployment_url": deployment_url,
+        "domain": domain,
+        "dns": dns,
+        "id": data.get("id", ""),
+        "raw": data,
+    }
 
 
 def delete_tenant_admin_from_vercel(tenant_key, domain):
