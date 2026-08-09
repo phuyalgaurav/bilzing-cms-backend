@@ -39,7 +39,10 @@ class ModuleConfigurationTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response["Location"], reverse("admin:index"))
+        self.assertEqual(
+            response["Location"],
+            reverse("admin:tenants_tenantsite_cms_hub", args=(tenant.pk,)),
+        )
         self.assertEqual(self.client.session["cms_admin_tenant_key"], tenant.tenant_key)
 
     @patch("apps.tenants.admin.delete_tenant_resources")

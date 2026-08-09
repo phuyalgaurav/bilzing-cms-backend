@@ -730,7 +730,7 @@ class TenantIsolationAPITests(TransactionTestCase):
 
         self.assertRedirects(
             response,
-            reverse("admin:index"),
+            reverse("admin:tenants_tenantsite_cms_hub", args=(self.tenant.pk,)),
             fetch_redirect_response=False,
         )
         self.assertEqual(self.client.session[ADMIN_TENANT_SESSION_KEY], self.tenant_key)
