@@ -154,10 +154,11 @@ def deploy_tenant_admin_to_vercel(
         json={
             "name": project_name,
             "project": project_id,
+            "target": "production",
             "gitSource": {
                 "type": "github",
                 "repoId": repository_id,
-                "ref": "refs/heads/main",
+                "ref": "main",
             },
             "meta": {"tenantKey": tenant_key},
         },

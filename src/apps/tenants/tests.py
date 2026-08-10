@@ -291,6 +291,8 @@ class VercelServiceTests(SimpleTestCase):
         deployment_call = post.call_args_list[3]
         self.assertNotIn("env", deployment_call.kwargs["json"])
         self.assertEqual(deployment_call.kwargs["json"]["project"], "prj_tenant")
+        self.assertEqual(deployment_call.kwargs["json"]["target"], "production")
+        self.assertEqual(deployment_call.kwargs["json"]["gitSource"]["ref"], "main")
 
     @patch("apps.tenants.services.vercel.configure_tenant_domain")
     @patch("apps.tenants.services.vercel.requests.post")
