@@ -2,6 +2,7 @@ from django.core.management import call_command
 from django.db import connections
 
 from apps.cms.models import Navigation, Page, Post, TenantMember, TenantRole
+from apps.cms.permissions import default_permissions
 from config.celery import app
 
 from .context import tenant_context
@@ -9,17 +10,9 @@ from .databases import register_tenant_database
 from .models import DeploymentLog, TenantSite
 from .services.admin_frontend import delete_tenant_admin, deploy_tenant_admin
 
-ROLE_PERMISSIONS = {
-    TenantRole.SUPER_ADMIN: [
-        "view",
-        "add",
-        "change",
-        "delete",
-        "publish",
-        "manage_users",
-    ],
-    TenantRole.EDITOR: ["view", "add", "change", "publish"],
-    TenantRole.VIEWER: ["view"],
+BUILTIN_ROLE_POLICIES = {
+    role: sorted(default_permissions(role))
+    for role, _ in TenantRole.ROLE_CHOICES
 }
 
 
@@ -115,7 +108,7 @@ def provision_tenant_task(self, tenant_site_id):
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA busy_timeout=20000;")
         with tenant_context(tenant.tenant_key):
-            for name, permissions in ROLE_PERMISSIONS.items():
+            for name, permissions in BUILTIN_ROLE_POLICIES.items():
                 TenantRole.objects.using(alias).update_or_create(
                     name=name, defaults={"permissions": permissions}
                 )

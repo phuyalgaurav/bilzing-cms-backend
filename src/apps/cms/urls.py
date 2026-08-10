@@ -6,22 +6,29 @@ from .views import (
     AcceptTenantInvitationView,
     AttendanceRecordsViewSet,
     AdminResourceActionView,
+    AdminResourceBulkView,
+    AdminResourceExportView,
+    AdminResourceImportView,
     AdminModuleDirectoryView,
-    LegacyAdminResourceViewSet,
     MediaBlockViewSet,
     DocumentVersionsViewSet,
     NavigationViewSet,
     PageViewSet,
     PostViewSet,
     PublicModuleDirectoryView,
-    LegacyPublicResourceViewSet,
+    RateLimitPolicyView,
     TenantAdminConfigView,
+    TenantCapabilitiesView,
     TenantMemberViewSet,
     TenantPasswordResetConfirmView,
     TenantPasswordResetRequestView,
     TenantTokenObtainPairView,
     TenantTokenRefreshView,
     StockMovementsViewSet,
+    RecordAttachmentView,
+    RecordContextView,
+    RecordNoteView,
+    RecordTagView,
 )
 from .resource_views import resource_viewsets
 
@@ -35,22 +42,7 @@ router.register("admin/stock-movements", StockMovementsViewSet, basename="stock-
 router.register("admin/document-versions", DocumentVersionsViewSet, basename="document-version")
 router.register("admin/attendance-records", AttendanceRecordsViewSet, basename="attendance-record")
 
-admin_module_collection = LegacyAdminResourceViewSet.as_view(
-    {"get": "list", "post": "create"}
-)
-admin_module_detail = LegacyAdminResourceViewSet.as_view(
-    {
-        "get": "retrieve",
-        "put": "update",
-        "patch": "partial_update",
-        "delete": "destroy",
-    }
-)
 admin_resource_action = AdminResourceActionView.as_view()
-public_module_collection = LegacyPublicResourceViewSet.as_view(
-    {"get": "list", "post": "create"}
-)
-public_module_detail = LegacyPublicResourceViewSet.as_view({"get": "retrieve"})
 
 
 def canonical_resource_patterns():
@@ -71,10 +63,64 @@ def canonical_resource_patterns():
                     name=f"admin-{name}-list",
                 ),
                 path(
+                    f"admin/{resource_path}/bulk/",
+                    AdminResourceBulkView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-bulk",
+                ),
+                path(
+                    f"admin/{resource_path}/export/",
+                    AdminResourceExportView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-export",
+                ),
+                path(
+                    f"admin/{resource_path}/import/",
+                    AdminResourceImportView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-import",
+                ),
+                path(
                     f"admin/{resource_path}/<slug:slug>/actions/<slug:action>/",
                     admin_resource_action,
                     {"resource_path": resource_path},
                     name=f"admin-{name}-action",
+                ),
+                path(
+                    f"admin/{resource_path}/<slug:slug>/context/",
+                    RecordContextView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-context",
+                ),
+                path(
+                    f"admin/{resource_path}/<slug:slug>/tags/",
+                    RecordTagView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-tags",
+                ),
+                path(
+                    f"admin/{resource_path}/<slug:slug>/tags/<slug:tag_slug>/",
+                    RecordTagView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-tag-detail",
+                ),
+                path(
+                    f"admin/{resource_path}/<slug:slug>/notes/",
+                    RecordNoteView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-notes",
+                ),
+                path(
+                    f"admin/{resource_path}/<slug:slug>/attachments/",
+                    RecordAttachmentView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-attachments",
+                ),
+                path(
+                    f"admin/{resource_path}/<slug:slug>/attachments/<int:attachment_id>/",
+                    RecordAttachmentView.as_view(),
+                    {"resource_path": resource_path},
+                    name=f"admin-{name}-attachment-detail",
                 ),
                 path(
                     f"admin/{resource_path}/<slug:slug>/",
@@ -97,29 +143,11 @@ def canonical_resource_patterns():
 
 
 urlpatterns = [
+    path("rate-limits/", RateLimitPolicyView.as_view(), name="rate-limits"),
+    path("tenant-capabilities/", TenantCapabilitiesView.as_view(), name="tenant-capabilities"),
     path("tenant-config/", TenantAdminConfigView.as_view(), name="tenant-config"),
     path("admin/modules/", AdminModuleDirectoryView.as_view(), name="admin-modules"),
     path("public/modules/", PublicModuleDirectoryView.as_view(), name="public-modules"),
-    path(
-        "admin/modules/<slug:module_key>/<slug:resource_type>/",
-        admin_module_collection,
-        name="admin-module-record-list",
-    ),
-    path(
-        "admin/modules/<slug:module_key>/<slug:resource_type>/<slug:slug>/",
-        admin_module_detail,
-        name="admin-module-record-detail",
-    ),
-    path(
-        "public/modules/<slug:module_key>/<slug:resource_type>/",
-        public_module_collection,
-        name="public-module-record-list",
-    ),
-    path(
-        "public/modules/<slug:module_key>/<slug:resource_type>/<slug:slug>/",
-        public_module_detail,
-        name="public-module-record-detail",
-    ),
     path(
         "auth/invitations/accept/",
         AcceptTenantInvitationView.as_view(),

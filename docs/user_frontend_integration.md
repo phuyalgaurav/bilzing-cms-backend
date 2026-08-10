@@ -89,11 +89,40 @@ module selection.
 
 On startup or during a server render:
 
-1. Fetch `GET /api/v1/tenant-config/`.
-2. Confirm the returned `tenant_key` matches the deployment configuration.
-3. Fetch `GET /api/v1/public/modules/`.
-4. Render routes and components only for resources present in the directory.
-5. Fetch the required resources in parallel.
+1. Fetch `GET /api/v1/tenant-capabilities/`.
+2. Confirm `tenant.key` matches the deployment configuration.
+3. Build routes, navigation, forms, and components only for the returned `modules` and resources.
+4. Use each resource's `public_endpoint`, `public_read`, `public_create`, `fields`, `workflow`, and relationship metadata rather than hardcoding a business preset.
+5. Fetch the required records in parallel.
+
+### Consumer capability discovery
+
+`GET /api/v1/tenant-capabilities/` is the single consumer-frontend discovery endpoint. It is tenant-scoped, cacheable, and safe for public use. It returns the active tenant, the deployed tenant-admin URL when available, all public modules/resources, and every field contract exposed to a consumer frontend.
+
+```json
+{
+  "version": "v1",
+  "tenant": {"key": "acme", "name": "Acme", "enabled_modules": ["website_pages", "service_catalog"]},
+  "admin": {"url": "https://admin.acme.example", "available": true},
+  "endpoints": {"public_modules": "/api/v1/public/modules/"},
+  "modules": [
+    {
+      "key": "service_catalog",
+      "resources": [
+        {
+          "key": "services",
+          "public_endpoint": "/api/v1/services/",
+          "public_read": true,
+          "public_create": false,
+          "fields": [{"key": "name", "label": "Name", "type": "text", "required": true}]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Do not render a feature simply because it exists in this documentation. Render it only when it appears in this response. The returned admin URL is for a "Manage your business" link; it is not an API credential and should never be embedded as a service secret.
 
 `tenant-config` returns:
 

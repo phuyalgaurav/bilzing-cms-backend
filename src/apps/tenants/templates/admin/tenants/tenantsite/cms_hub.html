@@ -1,0 +1,31 @@
+{% extends "admin/base_site.html" %}
+
+{% block content %}
+  <div id="content-main">
+    <div class="module aligned">
+      <h2>{{ tenant.name }} CMS</h2>
+      <p>Choose what you want to manage. Every change is isolated to this tenant.</p>
+      <p><a href="{% url 'admin:tenants_tenantsite_change' tenant.pk %}">← Back to tenant settings</a></p>
+    </div>
+    <div class="app-cms module">
+      <table>
+        <caption>CMS records</caption>
+        <tbody>
+          {% for resource in resources %}
+            <tr>
+              <th scope="row"><a href="{{ resource.manage_url }}">{{ resource.label }}</a></th>
+              <td><a href="{{ resource.manage_url }}">Manage</a></td>
+              <td>
+                {% if resource.create_url %}
+                  <a class="addlink" href="{{ resource.create_url }}">Create {{ resource.label|lower }}</a>
+                {% endif %}
+              </td>
+            </tr>
+          {% empty %}
+            <tr><td>No CMS models are available for this tenant.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+{% endblock %}

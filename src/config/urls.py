@@ -9,7 +9,20 @@ schema_view = get_schema_view(
     openapi.Info(
         title="Bilzing CMS API",
         default_version="v1",
-        description="Tenant admin and public headless CMS endpoints.",
+        description=(
+            "Tenant admin and public headless CMS endpoints.\\n\\n"
+            "### Rate limits\\n"
+            "Limits are per tenant and authenticated user (or visitor IP). A `429` "
+            "response includes `rate_limit.scope`, `rate_limit.rate`, "
+            "`rate_limit.retry_after_seconds`, and a `Retry-After` header.\\n\\n"
+            "- Tenant API: 1,200/min\\n"
+            "- Public reads: 600/min\\n"
+            "- Public submissions: 120/min\\n"
+            "- Admin changes: 240/min\\n"
+            "- Sign-in/token refresh: 20/min\\n"
+            "- Password recovery: 6/hour\\n"
+            "- Invitation acceptance: 12/hour"
+        ),
     ),
     public=True,
     permission_classes=(permissions.AllowAny,),

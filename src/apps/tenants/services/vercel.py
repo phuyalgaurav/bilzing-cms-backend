@@ -26,6 +26,30 @@ def _team_params(**extra):
     return params
 
 
+def _github_repository_id():
+    """Return the GitHub numeric ID accepted by Vercel's gitSource API."""
+    repository_id = str(settings.ADMIN_PANEL_REPOSITORY).strip()
+    if not repository_id.isdecimal():
+        raise VercelConfigurationError(
+            "ADMIN_PANEL_REPOSITORY must be the numeric GitHub repository ID "
+            "for the tenant-admin source repository, not its URL or owner/name. "
+            "For phuyalgaurav/bilzing-cms-admin, set it to 1326453179."
+        )
+    return repository_id
+
+
+def _git_source_error(response):
+    detail = response.text[:500]
+    if response.status_code == 400 and "incorrect_git_source_info" in detail:
+        return (
+            "Vercel cannot access the configured GitHub repository. Confirm that "
+            "ADMIN_PANEL_REPOSITORY is its numeric GitHub ID and that the Vercel "
+            "GitHub App installed for the VERCEL_TEAM_ID has access to that "
+            "repository."
+        )
+    return f"Vercel deployment failed ({response.status_code}): {detail}"
+
+
 def _ensure_project(project_name):
     response = requests.get(
         f"{API_ROOT}/v9/projects/{project_name}",
@@ -76,6 +100,20 @@ def _add_project_domain(project_id, domain):
     # Vercel returns a conflict if the domain is already attached to this project.
     if response.status_code not in (200, 201, 409):
         response.raise_for_status()
+    return response.json() if response.content else {}
+
+
+def _remove_project_domain(project_name, domain):
+    """Detach the hostname before deleting its Vercel project."""
+    response = requests.delete(
+        f"{API_ROOT}/v9/projects/{project_name}/domains/{domain}",
+        headers=_headers(),
+        params=_team_params(),
+        timeout=30,
+    )
+    if response.status_code not in (200, 204, 404):
+        response.raise_for_status()
+    return "absent" if response.status_code == 404 else "deleted"
 
 
 def deploy_tenant_admin_to_vercel(
@@ -85,6 +123,7 @@ def deploy_tenant_admin_to_vercel(
         raise VercelConfigurationError(
             "VERCEL_TOKEN and ADMIN_PANEL_REPOSITORY are required"
         )
+    repository_id = _github_repository_id()
     project_name = f"{settings.VERCEL_PROJECT_PREFIX}-{tenant_key}"[:100]
     project = _ensure_project(project_name)
     project_id = project.get("id") or project_name
@@ -102,8 +141,12 @@ def deploy_tenant_admin_to_vercel(
             ),
         },
     )
+    dns = configure_tenant_domain(domain)
+    if dns["status"] == "error":
+        raise VercelConfigurationError(
+            f"Cloudflare DNS setup for {domain} failed: {dns['message']}"
+        )
     _add_project_domain(project_id, domain)
-    configure_tenant_domain(domain)
     response = requests.post(
         f"{API_ROOT}/v13/deployments",
         headers=_headers(),
@@ -111,34 +154,45 @@ def deploy_tenant_admin_to_vercel(
         json={
             "name": project_name,
             "project": project_id,
+            "target": "production",
             "gitSource": {
                 "type": "github",
-                "repoId": settings.ADMIN_PANEL_REPOSITORY,
-                "ref": "refs/heads/main",
+                "repoId": repository_id,
+                "ref": "main",
             },
             "meta": {"tenantKey": tenant_key},
         },
         timeout=30,
     )
     if not response.ok:
-        detail = response.text[:500]
-        raise VercelConfigurationError(
-            f"Vercel deployment failed ({response.status_code}): {detail}"
-        )
+        raise VercelConfigurationError(_git_source_error(response))
     data = response.json()
-    url = data.get("url")
-    if not url:
+    deployment_url = data.get("url")
+    if not deployment_url:
         raise RuntimeError("Vercel response did not contain a deployment URL")
-    if not url.startswith(("http://", "https://")):
-        url = f"https://{url}"
-    return {"url": url, "id": data.get("id", ""), "raw": data}
+    if not deployment_url.startswith(("http://", "https://")):
+        deployment_url = f"https://{deployment_url}"
+
+    # The generated Vercel URL is an implementation detail. Once the managed
+    # Cloudflare record exists, tenant links and CORS must use the branded URL.
+    custom_domain_ready = dns["status"] in {"created", "updated"}
+    url = f"https://{domain}" if custom_domain_ready else deployment_url
+    return {
+        "url": url,
+        "deployment_url": deployment_url,
+        "domain": domain,
+        "dns": dns,
+        "id": data.get("id", ""),
+        "raw": data,
+    }
 
 
 def delete_tenant_admin_from_vercel(tenant_key, domain):
-    """Remove the dedicated Vercel project and its managed DNS record."""
+    """Detach the custom domain, remove the project, then remove managed DNS."""
     if not settings.VERCEL_TOKEN:
         raise VercelConfigurationError("VERCEL_TOKEN is required")
     project_name = f"{settings.VERCEL_PROJECT_PREFIX}-{tenant_key}"[:100]
+    domain_status = _remove_project_domain(project_name, domain)
     response = requests.delete(
         f"{API_ROOT}/v9/projects/{project_name}",
         headers=_headers(),
@@ -148,4 +202,13 @@ def delete_tenant_admin_from_vercel(tenant_key, domain):
     if response.status_code != 404:
         response.raise_for_status()
     dns = remove_tenant_domain(domain)
-    return {"provider": "vercel", "dns": dns}
+    if dns["status"] == "error":
+        raise VercelConfigurationError(
+            f"Cloudflare DNS cleanup for {domain} failed: {dns['message']}"
+        )
+    return {
+        "provider": "vercel",
+        "project": "absent" if response.status_code == 404 else "deleted",
+        "domain": domain_status,
+        "dns": dns,
+    }

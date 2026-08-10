@@ -17,7 +17,7 @@
     </li>
     {% if original.admin_frontend_url %}
       <li>
-        <form method="post" action="{% url 'admin:tenants_tenantsite_delete_deployment' original.pk %}" onsubmit="return confirm('Delete this tenant admin deployment? The CMS data will remain.');">
+        <form method="post" action="{% url 'admin:tenants_tenantsite_delete_deployment' original.pk %}" onsubmit="return confirm('Delete this tenant admin deployment and its custom domain? CMS data will remain.');">
           {% csrf_token %}
           <button type="submit" class="deletelink">Delete admin deployment</button>
         </form>

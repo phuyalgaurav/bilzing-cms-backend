@@ -18,6 +18,50 @@ from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
 
 
 class ModuleConfigurationTests(TestCase):
+    def _tenant(self, tenant_key="managed-tenant"):
+        with patch("apps.tenants.tasks.provision_tenant_task.delay"):
+            return TenantSite.objects.create(
+                name="Managed Tenant",
+                tenant_key=tenant_key,
+                domain=f"{tenant_key}.example.com",
+                admin_email=f"owner@{tenant_key}.example.com",
+            )
+
+    def test_manage_cms_opens_the_full_tenant_scoped_admin_index(self):
+        operator = CustomUser.objects.create_superuser(
+            "operator@example.com", "Operator-password-726!"
+        )
+        tenant = self._tenant()
+        self.client.force_login(operator)
+
+        response = self.client.post(
+            reverse("admin:tenants_tenantsite_manage_cms", args=(tenant.pk,))
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            response["Location"],
+            reverse("admin:tenants_tenantsite_cms_hub", args=(tenant.pk,)),
+        )
+        self.assertEqual(self.client.session["cms_admin_tenant_key"], tenant.tenant_key)
+
+    @patch("apps.tenants.admin.delete_tenant_resources")
+    def test_admin_tenant_delete_runs_infrastructure_cleanup_first(self, cleanup):
+        operator = CustomUser.objects.create_superuser(
+            "operator@example.com", "Operator-password-726!"
+        )
+        tenant = self._tenant("delete-tenant")
+        self.client.force_login(operator)
+
+        response = self.client.post(
+            reverse("admin:tenants_tenantsite_delete", args=(tenant.pk,)),
+            {"post": "yes"},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        cleanup.assert_called_once()
+        self.assertFalse(TenantSite.objects.filter(pk=tenant.pk).exists())
+
     def test_django_admin_creates_tenant_owner_credentials_before_provisioning(self):
         operator = CustomUser.objects.create_superuser(
             "operator@example.com", "Operator-password-726!"
@@ -169,6 +213,31 @@ class ModuleConfigurationTests(TestCase):
     ADMIN_PANEL_REPOSITORY="123456789",
 )
 class VercelServiceTests(SimpleTestCase):
+    @override_settings(ADMIN_PANEL_REPOSITORY="phuyalgaurav/bilzing-cms-admin")
+    @patch("apps.tenants.services.vercel.requests.post")
+    @patch("apps.tenants.services.vercel.requests.get")
+    def test_rejects_a_repository_slug_before_provisioning(self, get, post):
+        from .services.vercel import (
+            VercelConfigurationError,
+            deploy_tenant_admin_to_vercel,
+        )
+
+        with self.assertRaisesMessage(
+            VercelConfigurationError,
+            "must be the numeric GitHub repository ID",
+        ):
+            deploy_tenant_admin_to_vercel(
+                "acme",
+                "https://api.example.com",
+                {},
+                "general_business",
+                BASE_MODULES,
+                "acme.example.com",
+            )
+
+        get.assert_not_called()
+        post.assert_not_called()
+
     @patch("apps.tenants.services.vercel.requests.post")
     @patch("apps.tenants.services.vercel.requests.get")
     def test_creates_project_upserts_environment_then_deploys(self, get, post):
@@ -222,6 +291,123 @@ class VercelServiceTests(SimpleTestCase):
         deployment_call = post.call_args_list[3]
         self.assertNotIn("env", deployment_call.kwargs["json"])
         self.assertEqual(deployment_call.kwargs["json"]["project"], "prj_tenant")
+        self.assertEqual(deployment_call.kwargs["json"]["target"], "production")
+        self.assertEqual(deployment_call.kwargs["json"]["gitSource"]["ref"], "main")
+
+    @patch("apps.tenants.services.vercel.configure_tenant_domain")
+    @patch("apps.tenants.services.vercel.requests.post")
+    @patch("apps.tenants.services.vercel.requests.get")
+    def test_uses_the_cloudflare_custom_domain_as_the_tenant_url(
+        self, get, post, configure_dns
+    ):
+        from .services.vercel import deploy_tenant_admin_to_vercel
+
+        configure_dns.return_value = {"status": "created", "zone": "example.com"}
+        existing_project = Mock(status_code=200)
+        existing_project.json.return_value = {"id": "prj_tenant"}
+        environment = Mock(status_code=200)
+        domain = Mock(status_code=201)
+        domain.content = b"{}"
+        domain.json.return_value = {}
+        deployment = Mock(status_code=200)
+        deployment.json.return_value = {"id": "dpl_1", "url": "cms-acme.vercel.app"}
+        get.return_value = existing_project
+        post.side_effect = [environment, domain, deployment]
+
+        result = deploy_tenant_admin_to_vercel(
+            "acme",
+            "https://api.example.com",
+            {},
+            "general_business",
+            BASE_MODULES,
+            "admin.example.com",
+        )
+
+        self.assertEqual(result["url"], "https://admin.example.com")
+        self.assertEqual(result["deployment_url"], "https://cms-acme.vercel.app")
+        self.assertEqual(result["domain"], "admin.example.com")
+
+    @patch("apps.tenants.services.vercel.configure_tenant_domain")
+    @patch("apps.tenants.services.vercel.requests.post")
+    @patch("apps.tenants.services.vercel.requests.get")
+    def test_fails_before_deploying_when_cloudflare_dns_fails(
+        self, get, post, configure_dns
+    ):
+        from .services.vercel import (
+            VercelConfigurationError,
+            deploy_tenant_admin_to_vercel,
+        )
+
+        existing_project = Mock(status_code=200)
+        existing_project.json.return_value = {"id": "prj_tenant"}
+        environment = Mock(status_code=200)
+        get.return_value = existing_project
+        post.return_value = environment
+        configure_dns.return_value = {"status": "error", "message": "zone unavailable"}
+
+        with self.assertRaisesMessage(VercelConfigurationError, "zone unavailable"):
+            deploy_tenant_admin_to_vercel(
+                "acme",
+                "https://api.example.com",
+                {},
+                "general_business",
+                BASE_MODULES,
+                "admin.example.com",
+            )
+
+        self.assertEqual(post.call_count, 1)
+
+    @patch("apps.tenants.services.vercel.remove_tenant_domain")
+    @patch("apps.tenants.services.vercel.requests.delete")
+    def test_deployment_deletion_detaches_domain_before_project_and_dns(
+        self, delete, remove_dns
+    ):
+        from .services.vercel import delete_tenant_admin_from_vercel
+
+        detached = Mock(status_code=204)
+        deleted_project = Mock(status_code=204)
+        delete.side_effect = [detached, deleted_project]
+        remove_dns.return_value = {"status": "deleted"}
+
+        result = delete_tenant_admin_from_vercel("acme", "admin.example.com")
+
+        self.assertEqual(result["domain"], "deleted")
+        self.assertEqual(result["project"], "deleted")
+        self.assertEqual(result["dns"], {"status": "deleted"})
+        self.assertIn(
+            "/v9/projects/cms-acme/domains/admin.example.com",
+            delete.call_args_list[0].args[0],
+        )
+        self.assertIn("/v9/projects/cms-acme", delete.call_args_list[1].args[0])
+
+    @patch("apps.tenants.services.vercel.configure_tenant_domain")
+    @patch("apps.tenants.services.vercel._add_project_domain")
+    @patch("apps.tenants.services.vercel._upsert_environment")
+    @patch("apps.tenants.services.vercel._ensure_project")
+    @patch("apps.tenants.services.vercel.requests.post")
+    def test_explains_missing_vercel_github_access(self, post, *_):
+        from .services.vercel import (
+            VercelConfigurationError,
+            deploy_tenant_admin_to_vercel,
+        )
+
+        deployment = Mock(status_code=400)
+        deployment.ok = False
+        deployment.text = '{"error":{"code":"incorrect_git_source_info"}}'
+        post.return_value = deployment
+
+        with self.assertRaisesMessage(
+            VercelConfigurationError,
+            "Vercel cannot access the configured GitHub repository",
+        ):
+            deploy_tenant_admin_to_vercel(
+                "acme",
+                "https://api.example.com",
+                {},
+                "general_business",
+                BASE_MODULES,
+                "acme.example.com",
+            )
 
 
 class LocalAdminServiceTests(SimpleTestCase):

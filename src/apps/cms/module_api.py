@@ -76,6 +76,29 @@ RESOURCE_WORKFLOWS = {
 }
 
 
+# Workflow transitions also maintain the domain timestamps that staff and
+# customer-facing applications use for reporting and fulfilment. Existing
+# timestamps are preserved when an action is retried.
+RESOURCE_TRANSITION_TIMESTAMPS = {
+    "inquiries": {"resolved": "resolved_at"},
+    "orders": {"confirmed": "placed_at"},
+    "payment-requests": {"paid": "paid_at"},
+    "deliveries": {
+        "dispatched": "dispatched_at",
+        "delivered": "delivered_at",
+    },
+    "quotations": {"sent": "sent_at"},
+    "invoices": {"paid": "paid_at"},
+    "recurring-subscriptions": {"cancelled": "cancelled_at"},
+    "registrations": {"checked_in": "checked_in_at"},
+    "applications": {
+        "submitted": "submitted_at",
+        "accepted": "decision_at",
+        "rejected": "decision_at",
+    },
+}
+
+
 RESOURCE_FIELD_OVERRIDES = {
     "business-profile": (_field("tagline"), _DESCRIPTION, _EMAIL, _PHONE, _URL),
     "social-links": (_field("platform"), _URL, _field("handle")),
@@ -160,6 +183,8 @@ def _model_fields(model, excluded=()):
         if isinstance(field, (models.ForeignKey, models.OneToOneField)):
             field_type = "relation"
             help_text = f"Select a {field.related_model._meta.verbose_name}."
+        elif field.choices:
+            field_type = "select"
         elif isinstance(field, models.FileField):
             field_type = "file"
         elif isinstance(field, models.JSONField):
@@ -180,8 +205,6 @@ def _model_fields(model, excluded=()):
             field_type = "number"
         elif isinstance(field, models.TextField):
             field_type = "textarea"
-        elif field.choices:
-            field_type = "select"
         relation_endpoint = ""
         relation_label_field = ""
         if field_type == "relation" and field.related_model in model_resources:
@@ -302,6 +325,11 @@ def resource_workflow(module_key, resource_type):
     return RESOURCE_WORKFLOWS.get(path, ())
 
 
+def resource_transition_timestamp(module_key, resource_type, target):
+    path = canonical_resource_path(module_key, resource_type)
+    return RESOURCE_TRANSITION_TIMESTAMPS.get(path, {}).get(target)
+
+
 MODULE_APIS = {
     "website_pages": ModuleAPI(
         ("pages", "navigations"),
@@ -417,9 +445,7 @@ MODULE_APIS = {
     ),
 }
 
-# Stable resource URLs for consumer and tenant-admin frontends.  The legacy
-# ``/modules/<module>/<resource>/`` URLs remain available for compatibility,
-# but clients no longer need to construct module paths dynamically.
+# Stable resource URLs for consumer and tenant-admin frontends.
 CANONICAL_RESOURCE_PATH_OVERRIDES = {
     ("analytics", "events"): "analytics-events",
     ("membership", "plans"): "membership-plans",
@@ -443,7 +469,7 @@ CANONICAL_RESOURCE_PATHS = {
 }
 
 
-def module_api_payload(module_key, *, public=False):
+def module_api_payload(module_key, *, public=False, request=None):
     contract = MODULE_APIS[module_key]
     resources = []
     for resource in contract.resources:
@@ -455,10 +481,23 @@ def module_api_payload(module_key, *, public=False):
             if resource == "members"
             else f"/api/v1/{resource}/"
         )
+        canonical_path = canonical_resource_path(module_key, resource)
+        allowed_actions = []
+        if request is not None and not dedicated:
+            from .permissions import has_tenant_action
+
+            allowed_actions = [
+                action
+                for action in (
+                    "view", "create", "edit", "delete", "publish", "workflow",
+                    "bulk", "import", "export",
+                )
+                if has_tenant_action(request, canonical_path, action)
+            ]
         resources.append(
             {
                 "key": resource,
-                "canonical_path": canonical_resource_path(module_key, resource),
+                "canonical_path": canonical_path,
                 "admin_endpoint": (
                     dedicated_endpoint
                     if dedicated
@@ -480,6 +519,7 @@ def module_api_payload(module_key, *, public=False):
                 ],
                 "actions": ["publish", "unpublish", "archive"]
                 + [f"set-{value}" for value, _ in resource_workflow(module_key, resource)],
+                "allowed_actions": allowed_actions,
             }
         )
     name, description = MODULE_CATALOG[module_key]

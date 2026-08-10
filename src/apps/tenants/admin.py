@@ -10,12 +10,14 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.validators import URLValidator
 from django.db import models, transaction
 from django.http import HttpResponseRedirect
+from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django_json_widget.widgets import JSONEditorWidget
 
 from .middleware import ADMIN_TENANT_SESSION_KEY
 from .models import DeploymentLog, TenantSite
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
+from .services.tenant_cleanup import delete_tenant_resources
 from .theme import default_admin_theme, normalized_admin_theme
 
 COLOR_PATTERN = re.compile(r"^(#[0-9a-f]{3,8}|rgba?\([\d\s,.%]+\))$", re.IGNORECASE)
@@ -306,6 +308,11 @@ class TenantSiteAdmin(admin.ModelAdmin):
                 name="tenants_tenantsite_manage_cms",
             ),
             path(
+                "<path:object_id>/cms/",
+                self.admin_site.admin_view(self.cms_hub),
+                name="tenants_tenantsite_cms_hub",
+            ),
+            path(
                 "<path:object_id>/redeploy/",
                 self.admin_site.admin_view(self.redeploy_admin_frontend),
                 name="tenants_tenantsite_redeploy",
@@ -339,7 +346,64 @@ class TenantSiteAdmin(admin.ModelAdmin):
             )
         request.session[ADMIN_TENANT_SESSION_KEY] = tenant.tenant_key
         self.message_user(request, f"Now managing CMS content for {tenant.name}.")
-        return HttpResponseRedirect(reverse("admin:cms_page_changelist"))
+        return HttpResponseRedirect(
+            reverse("admin:tenants_tenantsite_cms_hub", args=(tenant.pk,))
+        )
+
+    def cms_hub(self, request, object_id):
+        """Give control-plane staff a clear create/manage entry point for all CMS models."""
+        tenant = self.get_object(request, object_id)
+        if tenant is None:
+            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
+        if not self.has_view_permission(request, tenant):
+            raise PermissionDenied
+        if not tenant.is_active:
+            self.message_user(request, "Activate this tenant before managing CMS content.", messages.WARNING)
+            return HttpResponseRedirect(
+                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+            )
+        if request.session.get(ADMIN_TENANT_SESSION_KEY) != tenant.tenant_key:
+            request.session[ADMIN_TENANT_SESSION_KEY] = tenant.tenant_key
+            return HttpResponseRedirect(request.get_full_path())
+
+        resources = []
+        for model, model_admin in self.admin_site._registry.items():
+            if model._meta.app_label != "cms" or not model_admin.has_view_permission(request):
+                continue
+            metadata = model._meta
+            resources.append(
+                {
+                    "label": metadata.verbose_name_plural.capitalize(),
+                    "manage_url": reverse(f"admin:{metadata.app_label}_{metadata.model_name}_changelist"),
+                    "create_url": (
+                        reverse(f"admin:{metadata.app_label}_{metadata.model_name}_add")
+                        if model_admin.has_add_permission(request)
+                        else ""
+                    ),
+                }
+            )
+        resources.sort(key=lambda resource: resource["label"])
+        return TemplateResponse(
+            request,
+            "admin/tenants/tenantsite/cms_hub.html",
+            {
+                **self.admin_site.each_context(request),
+                "title": f"Manage {tenant.name}",
+                "tenant": tenant,
+                "resources": resources,
+            },
+        )
+
+    def delete_model(self, request, obj):
+        """Delete all tenant-owned infrastructure before the control-plane row."""
+        delete_tenant_resources(obj)
+        if request.session.get(ADMIN_TENANT_SESSION_KEY) == obj.tenant_key:
+            del request.session[ADMIN_TENANT_SESSION_KEY]
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        for tenant in queryset:
+            self.delete_model(request, tenant)
 
     def redeploy_admin_frontend(self, request, object_id):
         tenant = self.get_object(request, object_id)

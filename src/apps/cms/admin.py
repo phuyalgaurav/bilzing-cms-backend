@@ -8,6 +8,12 @@ from apps.tenants.context import get_current_tenant_key
 from apps.tenants.services.account_email import send_member_invitation
 
 from .models import (
+    CmsRecordActivity,
+    CmsRecordAttachment,
+    CmsRecordNote,
+    CmsRecordTag,
+    CmsWorkflowLink,
+    CmsTag,
     MediaBlock,
     Navigation,
     Page,
@@ -196,3 +202,13 @@ for _resource_model in RESOURCE_MODELS.values():
     admin.site.register(_resource_model, ConcreteResourceAdmin)
 for _support_model in SUPPORT_MODELS:
     admin.site.register(_support_model, SupportResourceAdmin)
+
+for _shared_model in (
+    CmsTag,
+    CmsRecordTag,
+    CmsRecordNote,
+    CmsRecordAttachment,
+    CmsRecordActivity,
+    CmsWorkflowLink,
+):
+    admin.site.register(_shared_model, SupportResourceAdmin)

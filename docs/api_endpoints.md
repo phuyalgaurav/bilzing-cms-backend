@@ -6,6 +6,10 @@ page as the raw endpoint reference.
 
 Live OpenAPI documentation is available at `/swagger/` and `/redoc/`. Every tenant API request must resolve a tenant using `X-Tenant-Key`, the tenant's exact custom domain, or `<tenant-key>.<CMS_BASE_DOMAIN>`.
 
+## Rate limits
+
+`GET /api/v1/rate-limits/` returns the current rate-limit policy. When a request is limited, the API returns `429` with a `rate_limit` object containing the applied scope, rate, and retry time. It also returns `Retry-After`, `X-RateLimit-Scope`, and `X-RateLimit-Limit` response headers. The CMS admin shows this information as a plain-language error with the exact wait time.
+
 ```http
 X-Tenant-Key: acme
 ```
@@ -23,6 +27,7 @@ Every tenant admin deployment is built from the one canonical repository describ
 | Method | Endpoint | Authentication | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/tenant-config/` | Public, tenant required | Returns the tenant name and current non-secret admin theme configuration. |
+| `GET` | `/api/v1/tenant-capabilities/` | Public, tenant required | Consumer-frontend discovery contract: enabled public modules, routes, fields, public write capability, admin location, and rate-limit endpoint. |
 
 ### Authentication
 

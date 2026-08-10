@@ -2,21 +2,45 @@
 
 from uuid import uuid4
 
-from rest_framework import filters, mixins, viewsets
+from rest_framework import filters, mixins, pagination, viewsets
 from rest_framework.exceptions import NotFound
 from rest_framework.permissions import AllowAny
+from django.utils.cache import patch_cache_control, patch_vary_headers
 
+from .audit import record_activity
 from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
 from .resource_serializers import (BusinessProfileSerializer, SocialLinksSerializer, FormsSerializer, InquiriesSerializer, SeoSettingsSerializer, RedirectsSerializer, SchemaSerializer, AnalyticsEventsSerializer, ReportsSerializer, TemplatesSerializer, NotificationSubscriptionsSerializer, AuthorsSerializer, CategoriesSerializer, TeamMembersSerializer, DepartmentsSerializer, ServicesSerializer, ServiceCategoriesSerializer, ProductsSerializer, ProductCategoriesSerializer, VariantsSerializer, StockItemsSerializer, SuppliersSerializer, WarehousesSerializer, OrdersSerializer, PaymentMethodsSerializer, PaymentRequestsSerializer, DeliveryZonesSerializer, DeliveriesSerializer, AvailabilitySerializer, AppointmentsSerializer, CustomersSerializer, ReviewsSerializer, OffersSerializer, MembershipPlansSerializer, MembershipsSerializer, DocumentsSerializer, AlbumsSerializer, GalleryItemsSerializer, ProjectsSerializer, LocationsSerializer, LeadsSerializer, PipelinesSerializer, QuoteRequestsSerializer, QuotationsSerializer, InvoicesSerializer, SubscriptionPlansSerializer, RecurringSubscriptionsSerializer, EventsSerializer, RegistrationsSerializer, FaqsSerializer, FaqCategoriesSerializer, PatientsSerializer, TreatmentsSerializer, RoomsSerializer, RoomTypesSerializer, ProgramsSerializer, ApplicationsSerializer, StudentsSerializer, ClassesSerializer, CasesSerializer, MenuSectionsSerializer, MenuItemsSerializer, PropertiesSerializer, PropertyInquiriesSerializer)
-from .permissions import TenantAdminAPIContentPermission
-from .module_api import MODULE_APIS
+from .permissions import HasResourceAction, TenantAdminAPIContentPermission
+from .module_api import MODULE_APIS, canonical_resource_path
+from .throttling import AdminMutationThrottle, PublicReadThrottle, PublicWriteThrottle, TenantClientThrottle
+
+
+class AdminPageNumberPagination(pagination.PageNumberPagination):
+    """Pagination for concrete tenant-admin resource collections."""
+
+    page_size = 25
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+    def paginate_queryset(self, queryset, request, view=None):
+        if "page" not in request.query_params:
+            return None
+        return super().paginate_queryset(queryset, request, view)
 
 class AdminResourceViewSet(viewsets.ModelViewSet):
-    permission_classes = [TenantAdminAPIContentPermission]
+    permission_classes = [HasResourceAction]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     ordering_fields = ["title", "slug", "status", "created_at", "updated_at"]
+    ordering = ["-updated_at"]
     search_fields = ["title", "slug"]
     lookup_field = "slug"
+    pagination_class = AdminPageNumberPagination
+
+    def get_throttles(self):
+        throttles = [TenantClientThrottle()]
+        if self.request.method not in {"GET", "HEAD", "OPTIONS"}:
+            throttles.append(AdminMutationThrottle())
+        return throttles
 
     def filter_queryset(self, queryset):
         searchable_types = ("CharField", "TextField", "EmailField")
@@ -36,12 +60,46 @@ class AdminResourceViewSet(viewsets.ModelViewSet):
             for key in allowed_filters
             if key in model_fields and self.request.query_params.get(key)
         }
-        return queryset.filter(**filters_to_apply)
+        return queryset.filter(**filters_to_apply).order_by(*self.ordering)
 
     def initial(self, request, *args, **kwargs):
         if not request.tenant.has_module(self.required_module):
             raise NotFound("This module is not enabled for the tenant.")
         return super().initial(request, *args, **kwargs)
+
+    def get_permissions(self):
+        self.permission_action = (
+            "view"
+            if self.request.method in {"GET", "HEAD", "OPTIONS"}
+            else "delete"
+            if self.request.method == "DELETE"
+            else "create"
+            if self.action == "create"
+            else "edit"
+        )
+        return [permission() for permission in self.permission_classes]
+
+    @property
+    def canonical_path(self):
+        return canonical_resource_path(self.required_module, self.resource_type)
+
+    def perform_create(self, serializer):
+        instance = serializer.save()
+        record_activity(self.request, self.canonical_path, instance, "created")
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        changes = {
+            key: {"from": getattr(instance, key, None), "to": value}
+            for key, value in serializer.validated_data.items()
+            if getattr(instance, key, None) != value
+        }
+        instance = serializer.save()
+        record_activity(self.request, self.canonical_path, instance, "updated", changes)
+
+    def perform_destroy(self, instance):
+        record_activity(self.request, self.canonical_path, instance, "deleted")
+        super().perform_destroy(instance)
 
 class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin, viewsets.GenericViewSet):
     authentication_classes = []
@@ -50,6 +108,22 @@ class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
     ordering_fields = ["title", "slug", "created_at", "updated_at"]
     search_fields = ["title", "slug"]
     lookup_field = "slug"
+
+    def get_throttles(self):
+        return [PublicReadThrottle() if self.request.method in {"GET", "HEAD", "OPTIONS"} else PublicWriteThrottle()]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if request.method in {"GET", "HEAD", "OPTIONS"} and response.status_code == 200:
+            patch_cache_control(
+                response,
+                public=True,
+                max_age=60,
+                s_maxage=300,
+                stale_while_revalidate=60,
+            )
+            patch_vary_headers(response, ("X-Tenant-Key",))
+        return response
 
     def initial(self, request, *args, **kwargs):
         contract = MODULE_APIS[self.required_module]

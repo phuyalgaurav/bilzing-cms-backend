@@ -12,11 +12,23 @@ class TenantModel(TimeAuditModel):
 
 class TenantRole(TenantModel):
     SUPER_ADMIN = "super_admin"
+    ADMINISTRATOR = "administrator"
+    MANAGER = "manager"
     EDITOR = "editor"
+    SALES = "sales"
+    ACCOUNTANT = "accountant"
+    SUPPORT = "support"
+    STAFF = "staff"
     VIEWER = "viewer"
     ROLE_CHOICES = [
         (SUPER_ADMIN, "Super Admin"),
+        (ADMINISTRATOR, "Administrator"),
+        (MANAGER, "Manager"),
         (EDITOR, "Editor"),
+        (SALES, "Sales"),
+        (ACCOUNTANT, "Accountant"),
+        (SUPPORT, "Support"),
+        (STAFF, "Staff"),
         (VIEWER, "Viewer"),
     ]
 
@@ -57,6 +69,7 @@ class PublishableTenantModel(TenantModel):
 
 class Page(PublishableTenantModel):
     excerpt = models.TextField(blank=True)
+    featured_image = models.URLField(blank=True)
     content = models.JSONField(default=dict, blank=True)
     seo = models.JSONField(default=dict, blank=True)
 
@@ -125,6 +138,110 @@ class ResourceTenantModel(TenantModel):
 
     def __str__(self):
         return self.title or self.slug
+
+
+class CmsTag(TenantModel):
+    """Tenant-owned labels that can be attached to any CMS record."""
+
+    name = models.CharField(max_length=80, unique=True)
+    slug = models.SlugField(max_length=96, unique=True)
+    color = models.CharField(max_length=16, blank=True)
+
+    class Meta:
+        ordering = ("name",)
+
+    def __str__(self):
+        return self.name
+
+
+class CmsRecordTag(TenantModel):
+    """A tag assignment addressed by canonical resource path and record slug."""
+
+    resource_path = models.CharField(max_length=128, db_index=True)
+    record_slug = models.SlugField(max_length=220, db_index=True)
+    tag = models.ForeignKey(CmsTag, on_delete=models.CASCADE, related_name="assignments")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("resource_path", "record_slug", "tag"),
+                name="cms_unique_record_tag",
+            )
+        ]
+        indexes = [
+            models.Index(fields=("resource_path", "record_slug"), name="cms_record_tag_lookup"),
+        ]
+
+
+class CmsRecordNote(TenantModel):
+    """Internal staff note for a concrete CMS resource record."""
+
+    resource_path = models.CharField(max_length=128, db_index=True)
+    record_slug = models.SlugField(max_length=220, db_index=True)
+    body = models.TextField()
+    author_email = models.EmailField(blank=True)
+    assigned_to = models.EmailField(blank=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=("resource_path", "record_slug", "-created_at"), name="cms_record_note_lookup"),
+        ]
+
+
+class CmsRecordAttachment(TenantModel):
+    """A staff attachment retained alongside any concrete CMS resource record."""
+
+    resource_path = models.CharField(max_length=128, db_index=True)
+    record_slug = models.SlugField(max_length=220, db_index=True)
+    title = models.CharField(max_length=255, blank=True)
+    file = models.FileField(upload_to="record-attachments/%Y/%m/")
+    metadata = models.JSONField(default=dict, blank=True)
+    uploaded_by_email = models.EmailField(blank=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=("resource_path", "record_slug", "-created_at"), name="cms_record_attachment_lookup"),
+        ]
+
+
+class CmsRecordActivity(TenantModel):
+    """Immutable event log for admin work performed on tenant CMS records."""
+
+    resource_path = models.CharField(max_length=128, db_index=True)
+    record_slug = models.SlugField(max_length=220, db_index=True)
+    event = models.CharField(max_length=64)
+    actor_email = models.EmailField(blank=True)
+    changes = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=("resource_path", "record_slug", "-created_at"), name="cms_record_activity_lookup"),
+        ]
+
+
+class CmsWorkflowLink(TenantModel):
+    """Explicit cross-module link where a direct foreign key is unavailable."""
+
+    source_path = models.CharField(max_length=128, db_index=True)
+    source_slug = models.SlugField(max_length=220, db_index=True)
+    target_path = models.CharField(max_length=128, db_index=True)
+    target_slug = models.SlugField(max_length=220, db_index=True)
+    relation = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("source_path", "source_slug", "target_path", "target_slug", "relation"),
+                name="cms_unique_workflow_link",
+            )
+        ]
+        indexes = [
+            models.Index(fields=("source_path", "source_slug"), name="cms_workflow_source_lookup"),
+            models.Index(fields=("target_path", "target_slug"), name="cms_workflow_target_lookup"),
+        ]
 
 
 # Importing this registry registers each concrete optional-module model with

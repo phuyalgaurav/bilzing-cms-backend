@@ -7,7 +7,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connections
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import reverse
-from rest_framework.test import APIClient
+from rest_framework.exceptions import Throttled
+from rest_framework.test import APIClient, APIRequestFactory
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.tenants.context import tenant_context
@@ -20,6 +21,7 @@ from apps.tenants.tasks import provision_tenant_task
 from apps.users.models import CustomUser
 
 from .models import (
+    CmsWorkflowLink,
     MediaBlock,
     Navigation,
     Page,
@@ -27,13 +29,28 @@ from .models import (
     TenantMember,
     TenantRole,
 )
-from .module_api import CANONICAL_RESOURCE_PATHS, MODULE_APIS
+from .module_api import CANONICAL_RESOURCE_PATHS, MODULE_APIS, resource_fields
 from .resource_models import RESOURCE_MODELS, resource_model
 
 register_tenant_database("test-tenant")
 
 
 class TenantAwareAdminTests(SimpleTestCase):
+    def test_throttled_response_includes_the_active_policy_and_retry_details(self):
+        from .exceptions import cms_exception_handler
+
+        request = APIRequestFactory().get("/api/v1/pages/")
+        request.rate_limit_scope = "public_read"
+        response = cms_exception_handler(Throttled(wait=42), {"request": request})
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.data["code"], "rate_limited")
+        self.assertEqual(response.data["rate_limit"]["scope"], "public_read")
+        self.assertEqual(response.data["rate_limit"]["rate"], "600/min")
+        self.assertEqual(response.data["rate_limit"]["retry_after_seconds"], 42)
+        self.assertEqual(response["Retry-After"], "42")
+        self.assertEqual(response["X-RateLimit-Scope"], "public_read")
+
     def test_tenant_database_models_are_registered_but_hidden_without_selection(self):
         tenant_models = (
             *RESOURCE_MODELS.values(),
@@ -47,6 +64,40 @@ class TenantAwareAdminTests(SimpleTestCase):
 
         self.assertTrue(all(admin.site.is_registered(model) for model in tenant_models))
         self.assertFalse(admin.site._registry[Page].has_module_permission(None))
+
+    def test_visual_resources_and_business_choices_are_exposed_in_contracts(self):
+        visual_resources = {
+            ("settings", "business-profile"): {"logo", "cover_image"},
+            ("product_catalog", "products"): {"image", "gallery"},
+            ("offers", "offers"): {"image"},
+            ("events", "events"): {"image"},
+            ("room_management", "rooms"): {"image"},
+            ("menu_management", "menu-items"): {"image"},
+            ("property_listings", "properties"): {
+                "featured_image",
+                "gallery",
+            },
+        }
+        for (module_key, resource_key), expected_fields in visual_resources.items():
+            with self.subTest(module=module_key, resource=resource_key):
+                fields = {
+                    field.key: field
+                    for field in resource_fields(module_key, resource_key)
+                }
+                self.assertTrue(expected_fields.issubset(fields))
+                for field_name in expected_fields:
+                    expected_type = "json" if field_name == "gallery" else "url"
+                    self.assertEqual(fields[field_name].type, expected_type)
+
+        redirect_fields = {
+            field.key: field for field in resource_fields("seo_management", "redirects")
+        }
+        self.assertEqual(redirect_fields["code"].type, "select")
+        self.assertEqual(
+            {value for value, _ in redirect_fields["code"].options},
+            {301, 302, 307, 308},
+        )
+        self.assertIn("featured_image", {field.name for field in Page._meta.fields})
 
 
 @override_settings(CMS_BASE_DOMAIN="yourcms.test")
@@ -88,6 +139,21 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(set(MODULE_APIS), set(MODULE_CATALOG))
         self.assertTrue(all(contract.resources for contract in MODULE_APIS.values()))
 
+    def test_tenant_capabilities_exposes_the_complete_public_contract(self):
+        response = self.client.get(
+            "/api/v1/tenant-capabilities/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["tenant"]["key"], self.tenant_key)
+        self.assertEqual(payload["admin"]["url"], self.tenant.admin_frontend_url)
+        self.assertEqual(payload["endpoints"]["public_modules"], "/api/v1/public/modules/")
+        pages = next(module for module in payload["modules"] if module["key"] == "website_pages")
+        page_resource = next(resource for resource in pages["resources"] if resource["key"] == "pages")
+        self.assertTrue(page_resource["public_read"])
+        self.assertEqual(page_resource["admin_endpoint"], "/api/v1/pages/")
+
     def test_admin_module_directory_requires_tenant_member(self):
         response = self.client.get(
             "/api/v1/admin/modules/", HTTP_X_TENANT_KEY=self.tenant_key
@@ -102,6 +168,49 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertIn("service_catalog", [module["key"] for module in response.json()])
+
+    def test_action_level_roles_are_exposed_and_enforced(self):
+        self.tenant.enabled_modules = list(
+            dict.fromkeys((*self.tenant.enabled_modules, "crm", "orders"))
+        )
+        self.tenant.save(using="default", update_fields=["enabled_modules"])
+        editor_token = self.tenant_token(TenantRole.EDITOR)
+        sales_token = self.tenant_token(TenantRole.SALES)
+        editor_headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {editor_token}",
+        }
+        sales_headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {sales_token}",
+        }
+        directory = self.client.get("/api/v1/admin/modules/", **sales_headers)
+        self.assertEqual(directory.status_code, 200, directory.json())
+        leads = next(
+            resource
+            for module in directory.json()
+            if module["key"] == "crm"
+            for resource in module["resources"]
+            if resource["canonical_path"] == "leads"
+        )
+        self.assertIn("create", leads["allowed_actions"])
+        self.assertIn("workflow", leads["allowed_actions"])
+        self.assertNotIn("delete", leads["allowed_actions"])
+
+        denied = self.client.post(
+            "/api/v1/admin/orders/",
+            {"title": "Not allowed", "slug": "not-allowed", "customer": "Customer"},
+            format="json",
+            **editor_headers,
+        )
+        self.assertEqual(denied.status_code, 403)
+        lead = self.client.post(
+            "/api/v1/admin/leads/",
+            {"title": "Sales lead", "slug": "sales-lead", "name": "Sales lead"},
+            format="json",
+            **sales_headers,
+        )
+        self.assertEqual(lead.status_code, 201, lead.json())
 
     def test_public_directory_omits_private_only_modules(self):
         response = self.client.get(
@@ -165,7 +274,7 @@ class TenantIsolationAPITests(TransactionTestCase):
 
     def test_admin_can_publish_module_record_for_public_site(self):
         token = self.tenant_token()
-        endpoint = "/api/v1/admin/modules/service_catalog/services/"
+        endpoint = "/api/v1/admin/services/"
         response = self.client.post(
             endpoint,
             {
@@ -173,7 +282,7 @@ class TenantIsolationAPITests(TransactionTestCase):
                 "slug": "consulting",
                 "status": "published",
                 "visibility": "public",
-                "data": {"price": "100.00", "currency": "USD"},
+                "price": "100.00",
             },
             format="json",
             HTTP_X_TENANT_KEY=self.tenant_key,
@@ -183,7 +292,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertIsNotNone(response.json()["published_at"])
 
         response = self.client.get(
-            "/api/v1/public/modules/service_catalog/services/",
+            "/api/v1/services/",
             HTTP_X_TENANT_KEY=self.tenant_key,
         )
         self.assertEqual(response.status_code, 200)
@@ -216,7 +325,7 @@ class TenantIsolationAPITests(TransactionTestCase):
                 "slug": "canonical-service",
                 "status": "published",
                 "visibility": "public",
-                "data": {"price": "125.00"},
+                "price": "125.00",
             },
             format="json",
             HTTP_X_TENANT_KEY=self.tenant_key,
@@ -246,6 +355,10 @@ class TenantIsolationAPITests(TransactionTestCase):
                     "orders",
                     "customer_management",
                     "inventory",
+                    "payments",
+                    "delivery",
+                    "invoice",
+                    "events",
                 )
             )
         )
@@ -302,6 +415,41 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(order.status_code, 201, order.json())
         self.assertEqual(order.json()["amount"], "27.00")
+        self.assertRegex(order.json()["order_number"], r"^ORD-[A-F0-9]{12}$")
+
+        confirmed = self.client.post(
+            "/api/v1/admin/orders/order-1001/actions/set-confirmed/",
+            **headers,
+        )
+        self.assertEqual(confirmed.status_code, 200, confirmed.json())
+        self.assertEqual(confirmed.json()["operational_status"], "confirmed")
+        self.assertIsNotNone(confirmed.json()["placed_at"])
+        with tenant_context(self.tenant_key):
+            payment = resource_model("payments", "payment-requests").objects.get(
+                order_record_id=order.json()["id"]
+            )
+            self.assertTrue(
+                CmsWorkflowLink.objects.filter(
+                    source_path="orders",
+                    source_slug="order-1001",
+                    target_path="payment-requests",
+                    target_slug=payment.slug,
+                ).exists()
+            )
+        paid = self.client.post(
+            f"/api/v1/admin/payment-requests/{payment.slug}/actions/set-paid/",
+            **headers,
+        )
+        self.assertEqual(paid.status_code, 200, paid.json())
+        with tenant_context(self.tenant_key):
+            self.assertEqual(
+                resource_model("orders", "orders").objects.get(slug="order-1001").operational_status,
+                "paid",
+            )
+            self.assertTrue(
+                resource_model("delivery", "deliveries").objects.filter(order_record_id=order.json()["id"]).exists()
+            )
+
         updated_order = self.client.patch(
             "/api/v1/admin/orders/order-1001/",
             {
@@ -319,6 +467,48 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(updated_order.status_code, 200, updated_order.json())
         self.assertEqual(updated_order.json()["amount"], "35.00")
+
+        invoice = self.client.post(
+            "/api/v1/admin/invoices/",
+            {
+                "title": "Invoice 1001",
+                "slug": "invoice-1001",
+                "customer": "Customer",
+                "line_items": [
+                    {
+                        "description": "Service",
+                        "quantity": 1,
+                        "unit_price": "30.00",
+                        "tax_rate": "13.00",
+                    }
+                ],
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(invoice.status_code, 201, invoice.json())
+        self.assertRegex(invoice.json()["invoice_number"], r"^INV-[A-F0-9]{12}$")
+        self.assertEqual(invoice.json()["amount"], "33.90")
+
+        registration = self.client.post(
+            "/api/v1/admin/registrations/",
+            {
+                "title": "Jane's registration",
+                "slug": "jane-registration",
+                "event": "Launch day",
+                "attendee": "Jane",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(registration.status_code, 201, registration.json())
+        self.assertRegex(registration.json()["ticket_code"], r"^TKT-[A-F0-9]{12}$")
+        checked_in = self.client.post(
+            "/api/v1/admin/registrations/jane-registration/actions/set-checked_in/",
+            **headers,
+        )
+        self.assertEqual(checked_in.status_code, 200, checked_in.json())
+        self.assertIsNotNone(checked_in.json()["checked_in_at"])
 
         stock = self.client.post(
             "/api/v1/admin/stock-items/",
@@ -355,6 +545,101 @@ class TenantIsolationAPITests(TransactionTestCase):
                 stock_model.objects.get(pk=stock.json()["id"]).quantity, 10
             )
 
+    def test_shared_record_context_keeps_tags_notes_and_activity_tenant_scoped(self):
+        token = self.tenant_token()
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        created = self.client.post(
+            "/api/v1/admin/services/",
+            {
+                "title": "Context service",
+                "slug": "context-service",
+                "name": "Context service",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(created.status_code, 201, created.json())
+
+        tag = self.client.post(
+            "/api/v1/admin/services/context-service/tags/",
+            {"name": "Priority", "color": "#e11d48"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(tag.status_code, 201, tag.json())
+        self.assertEqual(tag.json()["tag"]["slug"], "priority")
+
+        note = self.client.post(
+            "/api/v1/admin/services/context-service/notes/",
+            {"body": "Follow up before launch.", "assigned_to": "staff@example.com"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(note.status_code, 201, note.json())
+        self.assertEqual(note.json()["author_email"], "super_admin@example.com")
+
+        context = self.client.get(
+            "/api/v1/admin/services/context-service/context/", **headers
+        )
+        self.assertEqual(context.status_code, 200, context.json())
+        self.assertEqual(context.json()["tags"][0]["tag"]["name"], "Priority")
+        self.assertEqual(context.json()["notes"][0]["body"], "Follow up before launch.")
+        self.assertEqual(
+            [item["event"] for item in context.json()["activity"]],
+            ["note_added", "tagged", "created"],
+        )
+
+    def test_shared_admin_list_tools_paginate_bulk_export_and_import(self):
+        token = self.tenant_token()
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        for slug in ("bulk-one", "bulk-two"):
+            response = self.client.post(
+                "/api/v1/admin/services/",
+                {"title": slug, "slug": slug, "name": slug},
+                format="json",
+                **headers,
+            )
+            self.assertEqual(response.status_code, 201, response.json())
+
+        page = self.client.get(
+            "/api/v1/admin/services/?page=1&page_size=1", **headers
+        )
+        self.assertEqual(page.status_code, 200, page.json())
+        self.assertEqual(page.json()["count"], 2)
+        self.assertEqual(len(page.json()["results"]), 1)
+
+        bulk = self.client.post(
+            "/api/v1/admin/services/bulk/",
+            {"action": "archive", "slugs": ["bulk-one", "bulk-two"]},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(bulk.status_code, 200, bulk.json())
+        self.assertTrue(all(item["status"] == "archived" for item in bulk.json()))
+
+        exported = self.client.get("/api/v1/admin/services/export/", **headers)
+        self.assertEqual(exported.status_code, 200)
+        self.assertEqual(exported["Content-Type"], "text/csv; charset=utf-8")
+        self.assertIn("bulk-one", exported.content.decode())
+
+        imported = self.client.post(
+            "/api/v1/admin/services/import/",
+            {"file": SimpleUploadedFile(
+                "services.csv",
+                b"title,slug,name,description\nImported service,imported-service,Imported service,From CSV\n",
+                content_type="text/csv",
+            )},
+            **headers,
+        )
+        self.assertEqual(imported.status_code, 201, imported.json())
+        self.assertEqual(imported.json()[0]["slug"], "imported-service")
+
     def test_public_site_cannot_read_private_or_draft_module_records(self):
         with tenant_context(self.tenant_key):
             resource_model("service_catalog", "services").objects.create(
@@ -365,7 +650,7 @@ class TenantIsolationAPITests(TransactionTestCase):
                 visibility="private",
             )
         response = self.client.get(
-            "/api/v1/public/modules/service_catalog/services/",
+            "/api/v1/services/",
             HTTP_X_TENANT_KEY=self.tenant_key,
         )
         self.assertEqual(response.status_code, 200)
@@ -373,8 +658,8 @@ class TenantIsolationAPITests(TransactionTestCase):
 
     def test_public_submission_is_private_and_available_to_admin(self):
         response = self.client.post(
-            "/api/v1/public/modules/contact_management/inquiries/",
-            {"title": "Website enquiry", "data": {"email": "person@example.com"}},
+            "/api/v1/inquiries/",
+            {"name": "Website enquiry", "email": "person@example.com"},
             format="json",
             HTTP_X_TENANT_KEY=self.tenant_key,
         )
@@ -382,7 +667,7 @@ class TenantIsolationAPITests(TransactionTestCase):
 
         token = self.tenant_token()
         response = self.client.get(
-            "/api/v1/admin/modules/contact_management/inquiries/",
+            "/api/v1/admin/inquiries/",
             HTTP_X_TENANT_KEY=self.tenant_key,
             HTTP_AUTHORIZATION=f"Bearer {token}",
         )
@@ -392,8 +677,8 @@ class TenantIsolationAPITests(TransactionTestCase):
 
     def test_public_cannot_submit_to_read_only_resource(self):
         response = self.client.post(
-            "/api/v1/public/modules/service_catalog/services/",
-            {"title": "Injected", "data": {}},
+            "/api/v1/services/",
+            {"title": "Injected"},
             format="json",
             HTTP_X_TENANT_KEY=self.tenant_key,
         )
@@ -409,7 +694,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.tenant.save(using="default", update_fields=["enabled_modules"])
         token = self.tenant_token()
         response = self.client.get(
-            "/api/v1/admin/modules/service_catalog/services/",
+            "/api/v1/admin/services/",
             HTTP_X_TENANT_KEY=self.tenant_key,
             HTTP_AUTHORIZATION=f"Bearer {token}",
         )
@@ -460,7 +745,7 @@ class TenantIsolationAPITests(TransactionTestCase):
 
         self.assertRedirects(
             response,
-            reverse("admin:cms_page_changelist"),
+            reverse("admin:tenants_tenantsite_cms_hub", args=(self.tenant.pk,)),
             fetch_redirect_response=False,
         )
         self.assertEqual(self.client.session[ADMIN_TENANT_SESSION_KEY], self.tenant_key)
@@ -957,7 +1242,14 @@ class TenantIsolationAPITests(TransactionTestCase):
         result = provision_tenant_task.run(self.tenant.pk)
         self.assertEqual(result, "https://test-tenant.vercel.app")
         with tenant_context(self.tenant_key):
-            self.assertEqual(TenantRole.objects.count(), 3)
+            self.assertEqual(
+                set(TenantRole.objects.values_list("name", flat=True)),
+                {choice for choice, _ in TenantRole.ROLE_CHOICES},
+            )
+            self.assertEqual(
+                TenantRole.objects.get(name=TenantRole.SUPER_ADMIN).permissions,
+                ["*"],
+            )
             self.assertEqual(
                 TenantMember.objects.get(email=self.tenant.admin_email).role,
                 TenantRole.SUPER_ADMIN,

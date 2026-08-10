@@ -16,6 +16,11 @@ from apps.tenants.services.account_email import (
 )
 
 from .models import (
+    CmsRecordActivity,
+    CmsRecordAttachment,
+    CmsRecordNote,
+    CmsRecordTag,
+    CmsTag,
     MediaBlock,
     Navigation,
     Page,
@@ -25,6 +30,58 @@ from .models import (
 )
 
 User = get_user_model()
+
+
+class CmsTagSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CmsTag
+        fields = ("id", "name", "slug", "color", "created_at", "updated_at")
+        read_only_fields = ("id", "created_at", "updated_at")
+
+
+class CmsRecordTagSerializer(serializers.ModelSerializer):
+    tag = CmsTagSerializer(read_only=True)
+
+    class Meta:
+        model = CmsRecordTag
+        fields = ("id", "tag", "created_at")
+        read_only_fields = fields
+
+
+class CmsRecordNoteSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CmsRecordNote
+        fields = (
+            "id",
+            "body",
+            "author_email",
+            "assigned_to",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "author_email", "created_at", "updated_at")
+
+
+class CmsRecordAttachmentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CmsRecordAttachment
+        fields = (
+            "id",
+            "title",
+            "file",
+            "metadata",
+            "uploaded_by_email",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "uploaded_by_email", "created_at", "updated_at")
+
+
+class CmsRecordActivitySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CmsRecordActivity
+        fields = ("id", "event", "actor_email", "changes", "created_at")
+        read_only_fields = fields
 
 
 class PageSerializer(serializers.ModelSerializer):
