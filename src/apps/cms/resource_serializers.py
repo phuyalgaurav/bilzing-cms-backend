@@ -62,8 +62,19 @@ class ResourceSerializerMixin:
 
     def validate(self, attrs):
         model = self.Meta.model
-        if attrs.get("status") == model.STATUS_PUBLISHED and not attrs.get("published_at"):
+        current_status = getattr(self.instance, "status", model.STATUS_DRAFT)
+        status = attrs.get("status", current_status)
+        attrs["visibility"] = (
+            model.VISIBILITY_PUBLIC
+            if status == model.STATUS_PUBLISHED
+            else model.VISIBILITY_PRIVATE
+        )
+        if status == model.STATUS_PUBLISHED and not attrs.get(
+            "published_at", getattr(self.instance, "published_at", None)
+        ):
             attrs["published_at"] = timezone.now()
+        elif status != model.STATUS_PUBLISHED:
+            attrs["published_at"] = None
         return attrs
 
     def create(self, validated_data):

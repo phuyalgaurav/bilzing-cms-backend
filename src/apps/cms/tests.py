@@ -298,6 +298,47 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()[0]["slug"], "consulting")
 
+    def test_publish_action_makes_a_public_resource_visible_on_the_website(self):
+        token = self.tenant_token()
+        response = self.client.post(
+            "/api/v1/admin/services/",
+            {
+                "title": "Private consulting",
+                "slug": "private-consulting",
+                "price": "100.00",
+            },
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(response.status_code, 201, response.json())
+        self.assertEqual(response.json()["visibility"], "private")
+
+        response = self.client.post(
+            "/api/v1/admin/services/private-consulting/actions/publish/",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertEqual(response.json()["status"], "published")
+        self.assertEqual(response.json()["visibility"], "public")
+
+        response = self.client.patch(
+            "/api/v1/admin/services/private-consulting/",
+            {"visibility": "private"},
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertEqual(response.json()["visibility"], "public")
+
+        response = self.client.get(
+            "/api/v1/services/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()[0]["slug"], "private-consulting")
+
     def test_canonical_module_endpoints_are_stable_and_tenant_scoped(self):
         self.assertEqual(len(CANONICAL_RESOURCE_PATHS), 64)
         token = self.tenant_token()

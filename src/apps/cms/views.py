@@ -318,11 +318,19 @@ class AdminResourceActionView(APIView):
         workflow_target = None
         if action == "publish":
             instance.status = model.STATUS_PUBLISHED
+            if hasattr(instance, "visibility"):
+                instance.visibility = model.VISIBILITY_PUBLIC
             instance.published_at = timezone.now()
         elif action == "unpublish":
             instance.status = model.STATUS_DRAFT
+            if hasattr(instance, "visibility"):
+                instance.visibility = model.VISIBILITY_PRIVATE
+            instance.published_at = None
         elif action == "archive":
             instance.status = model.STATUS_ARCHIVED
+            if hasattr(instance, "visibility"):
+                instance.visibility = model.VISIBILITY_PRIVATE
+            instance.published_at = None
         elif action.startswith("set-"):
             target = action.removeprefix("set-")
             allowed = {value for value, _ in resource_workflow(module_key, resource_type)}
@@ -380,11 +388,19 @@ class AdminResourceBulkView(APIView):
             workflow_target = None
             if action == "publish":
                 record.status = model.STATUS_PUBLISHED
+                if hasattr(record, "visibility"):
+                    record.visibility = model.VISIBILITY_PUBLIC
                 record.published_at = timezone.now()
             elif action == "unpublish":
                 record.status = model.STATUS_DRAFT
+                if hasattr(record, "visibility"):
+                    record.visibility = model.VISIBILITY_PRIVATE
+                record.published_at = None
             elif action == "archive":
                 record.status = model.STATUS_ARCHIVED
+                if hasattr(record, "visibility"):
+                    record.visibility = model.VISIBILITY_PRIVATE
+                record.published_at = None
             elif action.startswith("set-") and hasattr(record, "operational_status"):
                 target = action.removeprefix("set-")
                 allowed = {value for value, _ in resource_workflow(module_key, resource_type)}
