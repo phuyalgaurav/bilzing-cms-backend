@@ -1,99 +1,103 @@
-# Bilzing multi-tenant headless CMS
+# Bilzing CMS backend
 
-Production-oriented Django/DRF CMS with PostgreSQL for the global control plane and one isolated SQLite database per tenant. Feature apps inherit shared models and utilities from `apps.base`; global tenant management and tenant-scoped CMS content remain separate Django apps and database engines.
+Bilzing CMS is a multi-tenant Django REST Framework backend with a global
+PostgreSQL control plane and an isolated SQLite content database for every
+tenant. It powers two clients:
 
-## Architecture
+- the canonical Next.js tenant admin in `../bilzing-cms-admin`;
+- customer-facing websites and applications using the public REST API.
 
-```text
-bilzing-cms-backend/
-├── .env.example                         # production-only variables
-├── env/
-│   ├── .env.local.example               # local development variables
-│   └── .env.test.example                # isolated test variables
-├── prod.yml                             # PostgreSQL, web, Nginx, Redis, worker + beat
-├── compose/
-│   ├── Dockerfile
-│   └── production/
-│       ├── entrypoint.sh                # global + tenant migrations, static files
-│       └── nginx/nginx.conf             # wildcard/custom domains, TLS, throttling
-└── src/
-    ├── config/
-    │   ├── celery.py
-    │   ├── urls.py
-    │   └── settings/base.py             # PostgreSQL, tenant SQLite and integrations
-    └── apps/
-        ├── base/                         # shared abstract models and API helpers
-        ├── users/                        # global authentication users
-        ├── tenants/                      # global tenant control plane
-        │   ├── models.py                 # TenantSite and DeploymentLog
-        │   ├── context.py                # ContextVar tenant context
-        │   ├── databases.py              # safe lazy SQLite alias registration
-        │   ├── middleware.py             # header/domain/subdomain discovery
-        │   ├── router.py                 # global versus CMS app isolation
-        │   ├── signals.py                # enqueue provisioning after commit
-        │   ├── tasks.py                  # migration, WAL, seed, deploy
-        │   ├── services/                 # local/Vercel admin deploy, Cloudflare DNS, Brevo email
-        │   └── management/commands/
-        │       └── migrate_tenants.py
-        └── cms/                          # tenant database application
-            ├── models.py                 # dedicated content, module records, RBAC
-            ├── module_api.py             # all module/public capability contracts
-            ├── serializers.py
-            ├── permissions.py
-            ├── views.py
-            ├── urls.py
-            └── storage.py                # tenant-prefixed Cloudflare R2 storage
+The Django admin is the platform control plane. It creates tenants, selects
+modules, creates the first administrator, and manages tenant-admin deployments.
+Daily content and business operations belong in the tenant admin frontend.
+
+## Start here
+
+| Goal | Guide |
+| --- | --- |
+| Run locally or execute tests | [Getting started](docs/getting_started.md) |
+| Understand the system | [Architecture](docs/architecture.md) |
+| Configure environments | [Configuration](docs/configuration.md) |
+| Create, deploy, redeploy, or delete tenants | [Tenant lifecycle](docs/tenant_lifecycle.md) |
+| Use the tenant admin | [Tenant admin guide](docs/admin_guide.md) |
+| Understand every module | [Module reference](docs/modules.md) |
+| Integrate a consumer frontend | [Consumer frontend guide](docs/user_frontend_integration.md) |
+| Look up raw routes | [API reference](docs/api_endpoints.md) |
+| Understand roles and permissions | [RBAC](docs/rbac.md) |
+| Deploy and operate production | [Deployment](docs/deployment.md) |
+| Configure email | [Email](docs/email.md) |
+| Secure and monitor production | [Security operations](docs/security_operations.md) |
+| Diagnose a failure | [Troubleshooting](docs/troubleshooting.md) |
+
+## Local start
+
+```bash
+cp env/.env.local.example env/.env.local
+docker compose -f local.yml up --build
+docker compose -f local.yml exec web python src/manage.py createsuperuser
 ```
 
-The global PostgreSQL database contains `TenantSite`, `DeploymentLog`, global users, sessions, Celery Beat state, and Django control-plane tables. Each tenant database contains dedicated `Page`, `Post`, `Navigation`, `MediaBlock`, and concrete tables for every enabled module resource, plus tenant-local `TenantRole` and `TenantMember` tables. Tenant keys are validated before being used in filesystem paths.
+The shared API is available at `http://localhost:8000`. Use the configured
+`DJANGO_ADMIN_URL` for the control plane. Tenant requests must include a valid
+`X-Tenant-Key` unless the request host resolves the tenant.
 
-## Production start
+## Test
 
-1. Copy `.env.example` to `.env` and replace every placeholder.
-2. Put the full certificate chain and private key at the paths configured by `TLS_CERTIFICATE_PATH` and `TLS_PRIVATE_KEY_PATH`. The certificate must cover the platform wildcard and every custom domain routed by this Nginx instance.
-3. Run `docker compose -f prod.yml up --build -d`.
-4. Create a global superuser with `docker compose -f prod.yml exec web python manage.py createsuperuser`.
-5. Add a `TenantSite` in the control-plane admin and set its initial administrator password. Enable **Provision admin frontend** to create a tenant-configured Vercel deployment from the one canonical admin repository. Celery creates and migrates the tenant database, enables WAL and a 20-second busy timeout, seeds all roles plus the initial Super Admin membership, configures Cloudflare DNS for the tenant's custom domain, and records the outcome in `DeploymentLog`. The owner signs in with the credentials created in Django Admin; no initial email is sent.
+The intended test topology uses PostgreSQL in Docker and isolated tenant SQLite
+files:
 
-The web startup applies global PostgreSQL migrations and runs `migrate_tenants`. PostgreSQL data and tenant SQLite files use separate persistent Docker volumes.
+```bash
+cp env/.env.test.example env/.env.test
+docker compose -f test.yml up --build --abort-on-container-exit
+```
 
-## API
+Useful focused checks:
 
-Consumer applications should start with the [user frontend integration guide](docs/user_frontend_integration.md), which covers backend structure, module discovery, every public resource, frontend-specific query plans, Next.js examples, caching, and security. See [the complete endpoint reference](docs/api_endpoints.md) for tenant-admin, public-frontend, and control-plane routes. The one canonical admin application must follow the [admin frontend specification](docs/admin_frontend_template.md).
+```bash
+docker compose -f test.yml run --rm test python src/manage.py check
+docker compose -f test.yml run --rm test python src/manage.py makemigrations --check --dry-run
+```
 
-Tenant resolution accepts `X-Tenant-Key`, an exact `TenantSite.domain`, or `<tenant_key>.<CMS_BASE_DOMAIN>`.
+## Production overview
+
+```bash
+cp .env.example .env
+docker compose -f prod.yml up --build -d
+docker compose -f prod.yml exec web python src/manage.py createsuperuser
+```
+
+Production requires PostgreSQL, Redis, persistent tenant storage, TLS, Brevo
+SMTP, Cloudflare R2, and—when automatic tenant-admin deployment is enabled—
+Vercel and Cloudflare DNS credentials. Replace every placeholder before
+starting. Never commit `.env`, tenant databases, media credentials, TLS keys,
+deployment keys, or database dumps.
+
+## Core API contract
 
 ```text
+GET  /api/v1/tenant-capabilities/
+GET  /api/v1/tenant-config/
+GET  /api/v1/public/modules/
+GET  /api/v1/admin/modules/
 POST /api/v1/auth/token/
 POST /api/v1/auth/token/refresh/
-POST /api/v1/auth/invitations/accept/
-POST /api/v1/auth/password-reset/
-POST /api/v1/auth/password-reset/confirm/
-GET /api/v1/tenant-config/
-GET /api/v1/public/modules/
-GET /api/v1/services/
+GET  /api/v1/pages/
+GET  /api/v1/services/
 POST /api/v1/inquiries/
-GET|POST /api/v1/pages/
-GET|POST /api/v1/posts/
-GET|POST /api/v1/navigations/
-GET|POST /api/v1/media/
 ```
 
-Anonymous reads are limited to published, public content. Private content requires an authenticated Viewer token. Editors can create/update, and only Super Admins can delete. JWTs carry both `tenant_key` and `role`; a token for one tenant is rejected on another tenant request.
+Public clients discover enabled resources from tenant capabilities. Tenant
+admins discover canonical endpoints and allowed actions from the authenticated
+module directory. Disabled modules return `404`.
 
-Run all pending tenant migrations with:
+## Important boundaries
 
-```bash
-python src/manage.py migrate_tenants
-python src/manage.py migrate_tenants --tenant acme
-```
-
-Run the isolation/API tests with:
-
-```bash
-DJANGO_SETTINGS_MODULE=config.settings.test uv run python src/manage.py test apps.cms.tests apps.tenants.tests
-```
-
-## Operational limits
-
-SQLite-per-tenant gives strong file-level isolation and simple backups, but each tenant still has a single-writer database. Nginx rate limits bursts and SQLite uses WAL plus a busy timeout; workloads requiring sustained concurrent writes should move that tenant to a server database. Tenant database files must live on a local persistent volume, not NFS or an ephemeral container layer.
+- Global users, tenants, deployment logs, sessions, and schedules live in
+  PostgreSQL.
+- CMS models live only in the active tenant database.
+- Public responses contain only published, public records.
+- Public intake creates private records and cannot publish them.
+- JWTs are tenant-bound; the database membership and action permissions remain
+  authoritative after a token is issued.
+- SQLite tenant files must use local persistent block storage, not NFS or an
+  ephemeral container layer.

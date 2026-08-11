@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from .module_api import CANONICAL_RESOURCE_PATHS
+from .module_api import CANONICAL_RESOURCE_PATHS, MODULE_APIS
 from .views import (
     AcceptTenantInvitationView,
     AttendanceRecordsViewSet,
@@ -50,11 +50,15 @@ def canonical_resource_patterns():
     for resource_path in sorted(CANONICAL_RESOURCE_PATHS):
         name = resource_path.replace("-", "_")
         module_key, resource_type = CANONICAL_RESOURCE_PATHS[resource_path]
+        contract = MODULE_APIS[module_key]
         admin_viewset, public_viewset = resource_viewsets(module_key, resource_type)
         admin_collection_view = admin_viewset.as_view({"get": "list", "post": "create"})
         admin_detail_view = admin_viewset.as_view({"get": "retrieve", "put": "update", "patch": "partial_update", "delete": "destroy"})
-        public_collection_view = public_viewset.as_view({"get": "list", "post": "create"})
-        public_detail_view = public_viewset.as_view({"get": "retrieve"})
+        public_collection_actions = {}
+        if resource_type in contract.public_read:
+            public_collection_actions["get"] = "list"
+        if resource_type in contract.public_create:
+            public_collection_actions["post"] = "create"
         patterns.extend(
             (
                 path(
@@ -127,18 +131,24 @@ def canonical_resource_patterns():
                     admin_detail_view,
                     name=f"admin-{name}-detail",
                 ),
-                path(
-                    f"{resource_path}/",
-                    public_collection_view,
-                    name=f"{name}-list",
-                ),
-                path(
-                    f"{resource_path}/<slug:slug>/",
-                    public_detail_view,
-                    name=f"{name}-detail",
-                ),
             )
         )
+        if public_collection_actions:
+            patterns.append(
+                path(
+                    f"{resource_path}/",
+                    public_viewset.as_view(public_collection_actions),
+                    name=f"{name}-list",
+                )
+            )
+        if resource_type in contract.public_read:
+            patterns.append(
+                path(
+                    f"{resource_path}/<slug:slug>/",
+                    public_viewset.as_view({"get": "retrieve"}),
+                    name=f"{name}-detail",
+                )
+            )
     return patterns
 
 

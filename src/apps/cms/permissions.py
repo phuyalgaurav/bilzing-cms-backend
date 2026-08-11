@@ -101,6 +101,27 @@ def require_tenant_action(request, resource_path, action):
         raise PermissionDenied("You do not have permission for this action.")
 
 
+def require_lifecycle_action(request, resource_path, validated_data, instance=None):
+    """Prevent ordinary create/edit permissions from changing publication state."""
+    if instance is None:
+        exposes_record = (
+            validated_data.get("status") == "published"
+            or validated_data.get("visibility") == "public"
+            or validated_data.get("published_at") is not None
+        )
+        if exposes_record:
+            require_tenant_action(request, resource_path, "publish")
+        return
+    lifecycle_fields = {"status", "visibility", "published_at"}
+    changed = any(
+        field in validated_data
+        and getattr(instance, field, None) != validated_data[field]
+        for field in lifecycle_fields
+    )
+    if changed:
+        require_tenant_action(request, resource_path, "publish")
+
+
 class HasTenantRole(BasePermission):
     minimum_role = TenantRole.VIEWER
 

@@ -16,6 +16,8 @@ from django_json_widget.widgets import JSONEditorWidget
 
 from .middleware import ADMIN_TENANT_SESSION_KEY
 from .models import DeploymentLog, TenantSite
+from .context import tenant_context
+from .databases import register_tenant_database, tenant_database_path
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
 from .services.tenant_cleanup import delete_tenant_resources
 from .theme import default_admin_theme, normalized_admin_theme
@@ -185,6 +187,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
         "provision_admin_frontend",
         "deployment_status",
         "admin_deployment_provider",
+        "admin_deployment_domain",
         "is_active",
     )
     list_filter = (
@@ -201,6 +204,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
     readonly_fields = (
         "admin_frontend_url",
         "admin_deployment_provider",
+        "admin_deployment_domain",
         "created_at",
         "updated_at",
     )
@@ -241,6 +245,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
                     "admin_theme",
                     "admin_frontend_url",
                     "admin_deployment_provider",
+                    "admin_deployment_domain",
                 ),
                 "description": (
                     "Every tenant uses the same canonical admin-frontend repository. "
@@ -252,6 +257,14 @@ class TenantSiteAdmin(admin.ModelAdmin):
     )
 
     def save_model(self, request, obj, form, change):
+        previous_admin_email = ""
+        if change:
+            previous_admin_email = (
+                TenantSite.objects.using("default")
+                .only("admin_email")
+                .get(pk=obj.pk)
+                .admin_email.lower()
+            )
         password = form.cleaned_data.get("admin_password")
         if password:
             User.objects.db_manager("default").create_user(
@@ -260,6 +273,22 @@ class TenantSiteAdmin(admin.ModelAdmin):
                 is_active=True,
             )
         super().save_model(request, obj, form, change)
+        if change and tenant_database_path(obj.tenant_key).exists():
+            from apps.cms.models import TenantMember, TenantRole
+
+            alias = register_tenant_database(obj.tenant_key)
+            with tenant_context(obj.tenant_key):
+                TenantMember.objects.using(alias).update_or_create(
+                    email=obj.admin_email.lower(),
+                    defaults={
+                        "role": TenantRole.SUPER_ADMIN,
+                        "is_active": True,
+                    },
+                )
+                if previous_admin_email != obj.admin_email.lower():
+                    TenantMember.objects.using(alias).filter(
+                        email__iexact=previous_admin_email
+                    ).delete()
 
     @admin.action(description="Redeploy selected tenant admin frontends")
     def redeploy_admin_frontends(self, request, queryset):

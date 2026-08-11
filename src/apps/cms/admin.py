@@ -21,7 +21,16 @@ from .models import (
     TenantMember,
     TenantRole,
 )
+from .audit import delete_record_context, move_record_context
+from .module_api import CANONICAL_RESOURCE_PATHS
 from .resource_models import RESOURCE_MODELS, SUPPORT_MODELS
+
+
+RESOURCE_PATH_BY_MODEL = {
+    RESOURCE_MODELS[module_resource]: resource_path
+    for resource_path, module_resource in CANONICAL_RESOURCE_PATHS.items()
+    if module_resource in RESOURCE_MODELS
+}
 
 
 class TenantScopedAdmin(admin.ModelAdmin):
@@ -191,6 +200,26 @@ class ConcreteResourceAdmin(TenantScopedAdmin):
     search_fields = ("title", "slug")
     readonly_fields = ("created_at", "updated_at")
     formfield_overrides = {models.JSONField: {"widget": JSONEditorWidget}}
+
+    @property
+    def resource_path(self):
+        return RESOURCE_PATH_BY_MODEL[self.model]
+
+    def save_model(self, request, obj, form, change):
+        old_slug = None
+        if change:
+            old_slug = self.model.objects.only("slug").get(pk=obj.pk).slug
+        super().save_model(request, obj, form, change)
+        move_record_context(self.resource_path, old_slug, obj.slug)
+
+    def delete_model(self, request, obj):
+        delete_record_context(self.resource_path, obj.slug)
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        for obj in queryset.only("slug"):
+            delete_record_context(self.resource_path, obj.slug)
+        super().delete_queryset(request, queryset)
 
 
 class SupportResourceAdmin(TenantScopedAdmin):

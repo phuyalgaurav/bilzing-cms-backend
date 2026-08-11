@@ -12,9 +12,25 @@ from django.urls import reverse
 from apps.users.models import CustomUser
 
 from .admin import TenantSiteAdminForm
+from .context import get_current_tenant_key
 from .models import TenantSite
 from .modules import BASE_MODULES, configuration_payload, resolve_modules
 from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
+
+
+class TenantCleanupTests(SimpleTestCase):
+    @patch("apps.tenants.services.tenant_cleanup.default_storage")
+    def test_storage_cleanup_activates_the_tenant_namespace(self, storage):
+        from .services.tenant_cleanup import _delete_tenant_storage
+
+        storage.connection = None
+        storage.delete.side_effect = lambda _name: self.assertEqual(
+            get_current_tenant_key(), "cleanup-tenant"
+        )
+
+        _delete_tenant_storage("cleanup-tenant", ["media/example.jpg"])
+
+        storage.delete.assert_called_once_with("media/example.jpg")
 
 
 class ModuleConfigurationTests(TestCase):
@@ -213,6 +229,21 @@ class ModuleConfigurationTests(TestCase):
     ADMIN_PANEL_REPOSITORY="123456789",
 )
 class VercelServiceTests(SimpleTestCase):
+    @patch("apps.tenants.services.admin_frontend.delete_tenant_admin_from_vercel")
+    def test_deletion_uses_the_domain_recorded_by_the_deployment(self, delete):
+        from .services.admin_frontend import delete_tenant_admin
+
+        tenant = Mock(
+            tenant_key="acme",
+            domain="new.example.com",
+            admin_deployment_domain="deployed.example.com",
+            admin_deployment_provider="vercel",
+        )
+
+        delete_tenant_admin(tenant)
+
+        delete.assert_called_once_with("acme", "deployed.example.com")
+
     @override_settings(ADMIN_PANEL_REPOSITORY="phuyalgaurav/bilzing-cms-admin")
     @patch("apps.tenants.services.vercel.requests.post")
     @patch("apps.tenants.services.vercel.requests.get")
@@ -330,7 +361,7 @@ class VercelServiceTests(SimpleTestCase):
     @patch("apps.tenants.services.vercel.configure_tenant_domain")
     @patch("apps.tenants.services.vercel.requests.post")
     @patch("apps.tenants.services.vercel.requests.get")
-    def test_fails_before_deploying_when_cloudflare_dns_fails(
+    def test_fails_after_deploying_but_does_not_publish_a_broken_domain(
         self, get, post, configure_dns
     ):
         from .services.vercel import (
@@ -341,8 +372,15 @@ class VercelServiceTests(SimpleTestCase):
         existing_project = Mock(status_code=200)
         existing_project.json.return_value = {"id": "prj_tenant"}
         environment = Mock(status_code=200)
+        domain = Mock(status_code=201, content=b"{}")
+        domain.json.return_value = {}
+        deployment = Mock(status_code=200, ok=True)
+        deployment.json.return_value = {
+            "id": "dpl_1",
+            "url": "cms-acme.vercel.app",
+        }
         get.return_value = existing_project
-        post.return_value = environment
+        post.side_effect = [environment, domain, deployment]
         configure_dns.return_value = {"status": "error", "message": "zone unavailable"}
 
         with self.assertRaisesMessage(VercelConfigurationError, "zone unavailable"):
@@ -355,7 +393,7 @@ class VercelServiceTests(SimpleTestCase):
                 "admin.example.com",
             )
 
-        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_count, 3)
 
     @patch("apps.tenants.services.vercel.remove_tenant_domain")
     @patch("apps.tenants.services.vercel.requests.delete")

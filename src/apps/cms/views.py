@@ -16,7 +16,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.tenants.modules import MODULE_CATALOG
 
-from .audit import record_activity
+from .audit import delete_record_context, record_activity
 from .models import (
     CmsRecordActivity,
     CmsRecordAttachment,
@@ -43,11 +43,13 @@ from .module_api import (
     resource_workflow,
 )
 from .permissions import (
+    HasResourceAction,
     IsTenantAdmin,
     IsTenantViewer,
     PublicReadOrResourceAction,
     TenantAdminAPIContentPermission,
     TenantContentPermission,
+    require_lifecycle_action,
     require_tenant_action,
 )
 from .workflows import run_connected_workflow
@@ -301,6 +303,7 @@ class AdminResourceActionView(APIView):
     permission_classes = [TenantAdminAPIContentPermission]
     throttle_classes = [TenantClientThrottle, AdminMutationThrottle]
 
+    @transaction.atomic
     def post(self, request, resource_path, slug, action):
         module_key, resource_type, _ = checked_resource(
             request, resource_path=resource_path
@@ -364,14 +367,17 @@ class AdminResourceBulkView(APIView):
 
     permission_classes = [TenantAdminAPIContentPermission]
 
+    @transaction.atomic
     def post(self, request, resource_path):
         module_key, resource_type, model = bulk_resource(request, resource_path)
         action = str(request.data.get("action", ""))
-        require_tenant_action(
-            request,
-            resource_path,
-            "workflow" if action.startswith("set-") else "bulk",
-        )
+        require_tenant_action(request, resource_path, "bulk")
+        if action.startswith("set-"):
+            require_tenant_action(request, resource_path, "workflow")
+        elif action == "delete":
+            require_tenant_action(request, resource_path, "delete")
+        elif action in {"publish", "unpublish", "archive"}:
+            require_tenant_action(request, resource_path, "publish")
         slugs = request.data.get("slugs", [])
         if not isinstance(slugs, list) or not slugs:
             raise ValidationError({"slugs": "Select at least one record."})
@@ -380,7 +386,7 @@ class AdminResourceBulkView(APIView):
             raise ValidationError({"slugs": "One or more selected records do not exist."})
         if action == "delete":
             for record in records:
-                record_activity(request, resource_path, record, "deleted_bulk")
+                delete_record_context(resource_path, record.slug)
             model.objects.filter(slug__in=slugs).delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -448,6 +454,10 @@ class AdminResourceExportView(APIView):
                     value = value.pk
                 elif isinstance(value, (dict, list)):
                     value = json.dumps(value)
+                if isinstance(value, str) and value.lstrip().startswith(
+                    ("=", "+", "-", "@")
+                ):
+                    value = f"'{value}"
                 row[field_name] = value if value is not None else ""
             writer.writerow(row)
         response = HttpResponse(stream.getvalue(), content_type="text/csv; charset=utf-8")
@@ -464,12 +474,16 @@ class AdminResourceImportView(APIView):
         upload = request.FILES.get("file")
         if not upload:
             raise ValidationError({"file": "Upload a CSV file."})
+        if upload.size > 5 * 1024 * 1024:
+            raise ValidationError({"file": "CSV files cannot exceed 5 MB."})
         try:
             rows = list(csv.DictReader(upload.read().decode("utf-8-sig").splitlines()))
         except UnicodeDecodeError as exc:
             raise ValidationError({"file": "CSV files must be UTF-8 encoded."}) from exc
         if not rows:
             raise ValidationError({"file": "The CSV file has no data rows."})
+        if len(rows) > 5000:
+            raise ValidationError({"file": "CSV files cannot exceed 5,000 rows."})
         created = []
         errors = {}
         with transaction.atomic():
@@ -481,6 +495,9 @@ class AdminResourceImportView(APIView):
                 if not serializer.is_valid():
                     errors[row_number] = serializer.errors
                     continue
+                require_lifecycle_action(
+                    request, resource_path, serializer.validated_data
+                )
                 created.append(serializer.save())
             if errors:
                 transaction.set_rollback(True)
@@ -660,11 +677,27 @@ class TenantMemberViewSet(viewsets.ModelViewSet):
 
 
 class AdminSupportViewSet(viewsets.ModelViewSet):
-    permission_classes = [TenantAdminAPIContentPermission]
+    permission_classes = [HasResourceAction]
     filter_backends = [filters.OrderingFilter]
     ordering_fields = ["created_at", "updated_at"]
     ordering = ["-created_at"]
     parent_filters = ()
+
+    @property
+    def canonical_path(self):
+        return self.resource_path
+
+    def get_permissions(self):
+        self.permission_action = (
+            "view"
+            if self.request.method in {"GET", "HEAD", "OPTIONS"}
+            else "delete"
+            if self.request.method == "DELETE"
+            else "create"
+            if self.action == "create"
+            else "edit"
+        )
+        return [permission() for permission in self.permission_classes]
 
     def initial(self, request, *args, **kwargs):
         enabled_module_contract(request, self.required_module)
@@ -682,20 +715,29 @@ class AdminSupportViewSet(viewsets.ModelViewSet):
 
 class StockMovementsViewSet(AdminSupportViewSet):
     required_module = "inventory"
+    resource_path = "stock-items"
     queryset = StockMovements.objects.all()
     serializer_class = StockMovementsSerializer
     parent_filters = ("stock_item",)
 
     def perform_destroy(self, instance):
-        stock_item = instance.stock_item
         with transaction.atomic():
-            stock_item.quantity = (stock_item.quantity or 0) - instance.quantity_delta
+            stock_item = instance.stock_item.__class__.objects.select_for_update().get(
+                pk=instance.stock_item_id
+            )
+            next_quantity = (stock_item.quantity or 0) - instance.quantity_delta
+            if next_quantity < 0:
+                raise ValidationError(
+                    {"quantity": "Deleting this movement would make stock negative."}
+                )
+            stock_item.quantity = next_quantity
             stock_item.save(update_fields=("quantity", "updated_at"))
             super().perform_destroy(instance)
 
 
 class DocumentVersionsViewSet(AdminSupportViewSet):
     required_module = "document_management"
+    resource_path = "documents"
     queryset = DocumentVersions.objects.all()
     serializer_class = DocumentVersionsSerializer
     parent_filters = ("document",)
@@ -709,6 +751,7 @@ class DocumentVersionsViewSet(AdminSupportViewSet):
 
 class AttendanceRecordsViewSet(AdminSupportViewSet):
     required_module = "student_management"
+    resource_path = "students"
     queryset = AttendanceRecords.objects.all()
     serializer_class = AttendanceRecordsSerializer
     parent_filters = ("student", "class_record")
@@ -733,11 +776,14 @@ class TenantModelViewSet(viewsets.ModelViewSet):
 
     def finalize_response(self, request, response, *args, **kwargs):
         response = super().finalize_response(request, response, *args, **kwargs)
-        if (
+        is_safe_success = (
             request.method in {"GET", "HEAD", "OPTIONS"}
-            and not (request.user and request.user.is_authenticated)
             and response.status_code == 200
-        ):
+        )
+        is_authenticated = bool(
+            request.user and request.user.is_authenticated
+        )
+        if is_safe_success and not is_authenticated:
             patch_cache_control(
                 response,
                 public=True,
@@ -745,7 +791,14 @@ class TenantModelViewSet(viewsets.ModelViewSet):
                 s_maxage=300,
                 stale_while_revalidate=60,
             )
-            patch_vary_headers(response, ("X-Tenant-Key",))
+            patch_vary_headers(response, ("X-Tenant-Key", "Authorization"))
+        elif is_safe_success and is_authenticated:
+            patch_cache_control(
+                response,
+                private=True,
+                no_cache=True,
+                no_store=True,
+            )
         return response
 
     def get_permissions(self):
@@ -776,6 +829,21 @@ class TenantModelViewSet(viewsets.ModelViewSet):
             if "visibility" in model_fields:
                 queryset = queryset.filter(visibility="public")
         return queryset
+
+    def perform_create(self, serializer):
+        require_lifecycle_action(
+            self.request, self.resource_path, serializer.validated_data
+        )
+        serializer.save()
+
+    def perform_update(self, serializer):
+        require_lifecycle_action(
+            self.request,
+            self.resource_path,
+            serializer.validated_data,
+            serializer.instance,
+        )
+        serializer.save()
 
 
 class PageViewSet(TenantModelViewSet):

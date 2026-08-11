@@ -1,27 +1,22 @@
 # Getting started
 
-## Local development
+## Requirements
 
-Copy the local example, then start PostgreSQL, Django, Redis, a Celery worker, and Celery Beat. PostgreSQL holds global data; local tenant content uses SQLite files and filesystem media storage, so R2 and TLS credentials are not needed.
+- Docker with Compose
+- Git
+- Node.js and npm only when running the admin frontend directly
+- the sibling `bilzing-cms-admin` repository for local tenant-admin deployment
 
-The bundled workspace automatically mounts the sibling `bilzing-cms-admin` checkout read-only. Tenant deployments are disposable copies and never become Git repositories.
+The workspace root contains two independent Git repositories. Run backend Git
+commands inside `bilzing-cms-backend` and frontend Git commands inside
+`bilzing-cms-admin`.
+
+## Run the backend locally
 
 ```bash
+cd bilzing-cms-backend
 cp env/.env.local.example env/.env.local
 docker compose -f local.yml up --build
-```
-
-If the canonical admin checkout lives elsewhere, set `ADMIN_PANEL_LOCAL_REPOSITORY_PATH=/absolute/path/to/bilzing-cms-admin` in the shell or the backend root `.env` before starting Compose. Compose resolves this host path before reading `env/.env.local`.
-
-The canonical repository must satisfy [the admin frontend specification](./admin_frontend_template.md). When **Provision admin frontend** is enabled for a new tenant, its local admin is started on the first available port from `3000` through `3099` and the URL is saved on the tenant record.
-
-Previously provisioned local admins restart automatically with the Celery worker. This uses their saved deployment directories and sends no owner email.
-
-To prepare the test environment:
-
-```bash
-cp env/.env.test.example env/.env.test
-docker compose -f test.yml up --build --abort-on-container-exit
 ```
 
 Create the global control-plane administrator:
@@ -30,41 +25,90 @@ Create the global control-plane administrator:
 docker compose -f local.yml exec web python src/manage.py createsuperuser
 ```
 
-The API is at `http://localhost:8000`. For host-based tenant discovery locally, map a domain to `127.0.0.1` or send `X-Tenant-Key`.
+Open the Django admin using `DJANGO_ADMIN_URL`. The API is available at
+`http://localhost:8000`.
 
-## Production
+The local Compose configuration mounts `../bilzing-cms-admin` as the canonical
+admin source. If it lives elsewhere, set
+`ADMIN_PANEL_LOCAL_REPOSITORY_PATH=/absolute/path/to/bilzing-cms-admin` before
+starting Compose. Tenant-admin workspaces are disposable copies under the
+configured deployment directory and use ports 3000–3099 by default.
 
-Root `.env.example` is production-only. Copy it to `.env`, replace every required placeholder, mount valid TLS certificate files under `certs/`, and start:
+## Create the first tenant
+
+1. Open the Django control plane.
+2. Add a Tenant Site.
+3. Enter its name, unique tenant key, domain, administrator email, and initial
+   password.
+4. Choose a preset, then adjust enabled modules.
+5. Enable sample data only when wanted.
+6. Enable admin-frontend provisioning when the tenant needs its admin site.
+7. Save and monitor Deployment Logs.
+
+The first owner is not emailed. Sign in using the credentials entered above.
+Invite later employees from Members; those users receive email.
+
+## Run the admin frontend independently
+
+Connected mode:
 
 ```bash
-docker compose -f prod.yml up --build -d
-docker compose -f prod.yml ps
+cd ../bilzing-cms-admin
+cp .env.example .env.local
+npm ci
+npm run dev
 ```
 
-### Automatic production deployment
+Standalone demo mode needs no backend and supports every module in browser
+storage:
 
-`main` is the protected production branch and `dev` is the development branch.
-Changes must reach `main` through a pull request from `dev`; direct pushes to
-`main` are blocked. `.github/workflows/ci-deploy.yml` runs only after commits
-land on `main`. After a successful build, it connects to the VPS and deploys
-the exact commit that passed CI. Pull requests and pushes to other branches
-never deploy.
-Configure these GitHub Actions secrets or repository variables:
+```bash
+npm ci
+npm run dev:demo
+```
 
-| Name | Purpose |
-| --- | --- |
-| `DEPLOYMENT_KEY` | Private SSH key accepted by the VPS. `VPS_SSH_PRIVATE_KEY` and `SSH_PRIVATE_KEY` are supported as fallbacks. |
-| `VPS_HOST` | Direct VPS hostname or IP address only. Do not include `https://`, a username, or a Cloudflare-proxied hostname. |
-| `VPS_USER` | SSH username only, such as `root`. Do not use `root@host` or `/root`. |
-| `VPS_DEPLOY_PATH` | Absolute path to the backend checkout containing `prod.yml`. |
-| `VPS_PORT` | Optional SSH port; defaults to `22`. |
-| `VPS_KNOWN_HOSTS` | Recommended pinned `known_hosts` entry for the VPS. When absent, the workflow obtains it with `ssh-keyscan`. |
+Demo credentials are `admin@bilzing.test` / `demo1234`.
 
-The optional `PRODUCTION_HEALTH_URL` repository variable defaults to
-`https://cms-backend.bilzing.com/health/`. Deployments refuse to overwrite a
-dirty VPS checkout, fast-forward `main` to the tested commit, build before the
-maintenance window, verify Brevo SMTP authentication and sender acceptance from
-the VPS, restart Compose without deleting volumes, run Django's system check,
-and verify the public health endpoint.
+## Run tests
 
-The PostgreSQL password, R2 bucket, Brevo authenticated sender/domain and SMTP credentials, Vercel token, canonical GitHub repository ID, wildcard DNS, and certificate coverage must be configured before startup. Production creates one Vercel project per tenant from that same repository. Do not commit `.env`, tenant SQLite files, database dumps, or TLS keys.
+```bash
+cd ../bilzing-cms-backend
+cp env/.env.test.example env/.env.test
+docker compose -f test.yml up --build --abort-on-container-exit
+```
+
+Focused backend commands must run through the same Compose topology because the
+test database hostname is available only inside Docker:
+
+```bash
+docker compose -f test.yml run --rm test python src/manage.py check
+docker compose -f test.yml run --rm test python src/manage.py makemigrations --check --dry-run
+docker compose -f test.yml run --rm test python src/manage.py test apps.cms.tests
+```
+
+Frontend checks:
+
+```bash
+cd ../bilzing-cms-admin
+npm run lint
+npm run typecheck
+npm run build
+```
+
+## Apply migrations
+
+Container startup applies global migrations and runs tenant migrations. For
+manual maintenance:
+
+```bash
+docker compose -f local.yml exec web python src/manage.py migrate
+docker compose -f local.yml exec web python src/manage.py migrate_tenants
+docker compose -f local.yml exec web python src/manage.py migrate_tenants --tenant acme
+```
+
+## Next steps
+
+- Configure all environments with [Configuration](configuration.md).
+- Understand tenant creation and cleanup in [Tenant lifecycle](tenant_lifecycle.md).
+- Integrate a website with [Consumer frontend integration](user_frontend_integration.md).
+- Prepare production with [Deployment](deployment.md).

@@ -1,27 +1,62 @@
 # Production security operations
 
-The application now applies Nginx connection/request limits, Redis-backed API
-throttles, tenant-isolated public caching, TLS-only transport, HSTS, secure
-cookie defaults, `nosniff`, frame denial, and a restrictive referrer policy.
+Application controls include tenant database routing, tenant-bound JWTs,
+action-level RBAC, secure cookie defaults, TLS/HSTS, request and connection
+limits, Redis throttles, public-only caching, file/CSV validation, security
+headers, and tenant-prefixed storage.
 
-Before deploying, complete these operational controls:
+## Before launch
 
-1. At the VPS firewall, allow HTTP/HTTPS only from the current Cloudflare IP
-   ranges. Keep SSH available only from operator IP addresses or a VPN. Do not
-   expose PostgreSQL or Redis ports publicly.
-2. In Cloudflare, use Full (strict) TLS, enable managed WAF rules, bot-fight
-   protection, and rate-limit rules for the same auth/recovery paths. Keep the
-   origin IP private where possible.
-3. Use a unique 50+ character `DJANGO_SECRET_KEY`, strong database/Redis
-   credentials, and rotate Brevo, Cloudflare, Vercel, and R2 credentials when
-   staff access changes. Never store them in Git or browser environment values.
-4. Apply migrations and run `python src/manage.py check --deploy` inside the
-   production web container before each release. Review `429`, `401`, `403`,
-   and repeated `404` patterns in Nginx logs.
-5. Back up PostgreSQL and the tenant SQLite volume, test restoration regularly,
-   and keep Docker images and host security updates current.
+1. Allow HTTP/HTTPS at the VPS only from current Cloudflare IP ranges.
+2. Restrict SSH to operators or a VPN; disable password login when key access is
+   proven.
+3. Do not publish PostgreSQL or Redis ports.
+4. Use Cloudflare Full (strict), managed WAF rules, bot protection, and rate
+   limits for auth/recovery/submission paths.
+5. Use a unique long Django key and unique database/Redis credentials.
+6. Authenticate the actual Brevo sender domain and rotate integration tokens
+   when access changes.
+7. Scope Cloudflare, Vercel, R2, and GitHub credentials to the minimum required
+   account, zone, repository, bucket, and operations.
+8. Store tenant SQLite files on persistent local block storage.
+9. Back up PostgreSQL, tenant databases, and media; test restoration.
+10. Run `python src/manage.py check --deploy`, migration checks, and the full
+    tests before releases.
 
-Public API caching is intentionally short-lived. It never caches authenticated,
-cookie-bearing, auth, or admin responses. If a tenant needs an immediate public
-content change, restart the Nginx container to clear its local cache; otherwise
-the maximum normal delay is two minutes.
+## Ongoing monitoring
+
+Review:
+
+- repeated `401`, `403`, `404`, and `429` patterns;
+- Celery task failures and Deployment Logs;
+- Brevo bounces, sender rejections, and suppressions;
+- Cloudflare/Vercel API failures;
+- tenant SQLite lock pressure and volume capacity;
+- unusual public submission volume;
+- orphaned deployments or DNS records;
+- dependency and operating-system security updates.
+
+Internet scanners routinely request unrelated paths and leaked-file names.
+Expected `404` entries are not application breaches, but repeated exploit
+patterns can be blocked at Cloudflare. Never log secrets or full reset/invite
+tokens while investigating.
+
+## Data privacy
+
+- Keep patient, case, student, customer, invoice, inventory, delivery, and
+  internal documents out of public-readable resources.
+- Public submissions are private by construction but still require retention,
+  consent, access, and deletion policies.
+- Never accept raw card details in CMS records.
+- Internal notes/attachments/activity require authenticated admin access.
+- Delete tenant data only through the complete cleanup workflow.
+
+## Incident response
+
+1. Disable the affected tenant or integration credential.
+2. Preserve relevant application, Nginx, Cloudflare, Brevo, Vercel, and audit
+   logs without copying secrets into tickets/chat.
+3. Rotate exposed credentials and revoke sessions/tokens as appropriate.
+4. Verify cross-tenant isolation with direct tests before re-enabling.
+5. Restore from a known-good complete backup when integrity is uncertain.
+6. Document scope, timeline, remediation, and follow-up controls.

@@ -141,11 +141,6 @@ def deploy_tenant_admin_to_vercel(
             ),
         },
     )
-    dns = configure_tenant_domain(domain)
-    if dns["status"] == "error":
-        raise VercelConfigurationError(
-            f"Cloudflare DNS setup for {domain} failed: {dns['message']}"
-        )
     _add_project_domain(project_id, domain)
     response = requests.post(
         f"{API_ROOT}/v13/deployments",
@@ -172,6 +167,14 @@ def deploy_tenant_admin_to_vercel(
         raise RuntimeError("Vercel response did not contain a deployment URL")
     if not deployment_url.startswith(("http://", "https://")):
         deployment_url = f"https://{deployment_url}"
+
+    # Do not mutate public DNS until Vercel has accepted and created the
+    # deployment. A bad Git source must never leave an orphaned DNS record.
+    dns = configure_tenant_domain(domain)
+    if dns["status"] == "error":
+        raise VercelConfigurationError(
+            f"Cloudflare DNS setup for {domain} failed: {dns['message']}"
+        )
 
     # The generated Vercel URL is an implementation detail. Once the managed
     # Cloudflare record exists, tenant links and CORS must use the branded URL.
@@ -212,3 +215,15 @@ def delete_tenant_admin_from_vercel(tenant_key, domain):
         "domain": domain_status,
         "dns": dns,
     }
+
+
+def remove_tenant_admin_domain_from_vercel(tenant_key, domain):
+    """Remove an old branded hostname without deleting the tenant project."""
+    project_name = f"{settings.VERCEL_PROJECT_PREFIX}-{tenant_key}"[:100]
+    domain_status = _remove_project_domain(project_name, domain)
+    dns = remove_tenant_domain(domain)
+    if dns["status"] == "error":
+        raise VercelConfigurationError(
+            f"Cloudflare DNS cleanup for {domain} failed: {dns['message']}"
+        )
+    return {"domain": domain_status, "dns": dns}

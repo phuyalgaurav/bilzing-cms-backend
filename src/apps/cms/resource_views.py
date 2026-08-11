@@ -3,15 +3,24 @@
 from uuid import uuid4
 
 from rest_framework import filters, mixins, pagination, viewsets
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from django.utils.cache import patch_cache_control, patch_vary_headers
 
-from .audit import record_activity
+from .audit import delete_record_context, move_record_context, record_activity
 from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
 from .resource_serializers import (BusinessProfileSerializer, SocialLinksSerializer, FormsSerializer, InquiriesSerializer, SeoSettingsSerializer, RedirectsSerializer, SchemaSerializer, AnalyticsEventsSerializer, ReportsSerializer, TemplatesSerializer, NotificationSubscriptionsSerializer, AuthorsSerializer, CategoriesSerializer, TeamMembersSerializer, DepartmentsSerializer, ServicesSerializer, ServiceCategoriesSerializer, ProductsSerializer, ProductCategoriesSerializer, VariantsSerializer, StockItemsSerializer, SuppliersSerializer, WarehousesSerializer, OrdersSerializer, PaymentMethodsSerializer, PaymentRequestsSerializer, DeliveryZonesSerializer, DeliveriesSerializer, AvailabilitySerializer, AppointmentsSerializer, CustomersSerializer, ReviewsSerializer, OffersSerializer, MembershipPlansSerializer, MembershipsSerializer, DocumentsSerializer, AlbumsSerializer, GalleryItemsSerializer, ProjectsSerializer, LocationsSerializer, LeadsSerializer, PipelinesSerializer, QuoteRequestsSerializer, QuotationsSerializer, InvoicesSerializer, SubscriptionPlansSerializer, RecurringSubscriptionsSerializer, EventsSerializer, RegistrationsSerializer, FaqsSerializer, FaqCategoriesSerializer, PatientsSerializer, TreatmentsSerializer, RoomsSerializer, RoomTypesSerializer, ProgramsSerializer, ApplicationsSerializer, StudentsSerializer, ClassesSerializer, CasesSerializer, MenuSectionsSerializer, MenuItemsSerializer, PropertiesSerializer, PropertyInquiriesSerializer)
-from .permissions import HasResourceAction, TenantAdminAPIContentPermission
-from .module_api import MODULE_APIS, canonical_resource_path
+from .permissions import (
+    HasResourceAction,
+    TenantAdminAPIContentPermission,
+    require_lifecycle_action,
+)
+from .module_api import (
+    MODULE_APIS,
+    PUBLIC_CREATE_FIELDS,
+    PUBLIC_READ_HIDDEN_FIELDS,
+    canonical_resource_path,
+)
 from .throttling import AdminMutationThrottle, PublicReadThrottle, PublicWriteThrottle, TenantClientThrottle
 
 
@@ -84,21 +93,29 @@ class AdminResourceViewSet(viewsets.ModelViewSet):
         return canonical_resource_path(self.required_module, self.resource_type)
 
     def perform_create(self, serializer):
+        require_lifecycle_action(
+            self.request, self.canonical_path, serializer.validated_data
+        )
         instance = serializer.save()
         record_activity(self.request, self.canonical_path, instance, "created")
 
     def perform_update(self, serializer):
         instance = serializer.instance
+        old_slug = instance.slug
+        require_lifecycle_action(
+            self.request, self.canonical_path, serializer.validated_data, instance
+        )
         changes = {
             key: {"from": getattr(instance, key, None), "to": value}
             for key, value in serializer.validated_data.items()
             if getattr(instance, key, None) != value
         }
         instance = serializer.save()
+        move_record_context(self.canonical_path, old_slug, instance.slug)
         record_activity(self.request, self.canonical_path, instance, "updated", changes)
 
     def perform_destroy(self, instance):
-        record_activity(self.request, self.canonical_path, instance, "deleted")
+        delete_record_context(self.canonical_path, instance.slug)
         super().perform_destroy(instance)
 
 class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.CreateModelMixin, viewsets.GenericViewSet):
@@ -108,6 +125,39 @@ class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
     ordering_fields = ["title", "slug", "created_at", "updated_at"]
     search_fields = ["title", "slug"]
     lookup_field = "slug"
+
+    def create(self, request, *args, **kwargs):
+        allowed = PUBLIC_CREATE_FIELDS.get(
+            (self.required_module, self.resource_type), set()
+        )
+        unsupported = sorted(set(request.data) - allowed)
+        if unsupported:
+            raise ValidationError(
+                {
+                    "fields": [
+                        f"Unsupported public submission field: {field}"
+                        for field in unsupported
+                    ]
+                }
+            )
+        return super().create(request, *args, **kwargs)
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        field_owner = getattr(serializer, "child", serializer)
+        resource = (self.required_module, self.resource_type)
+        if self.request.method == "POST":
+            allowed = PUBLIC_CREATE_FIELDS.get(resource, set()) | {
+                "id",
+                "created_at",
+                "updated_at",
+            }
+            for field_name in set(field_owner.fields) - allowed:
+                field_owner.fields.pop(field_name)
+        else:
+            for field_name in PUBLIC_READ_HIDDEN_FIELDS.get(resource, set()):
+                field_owner.fields.pop(field_name, None)
+        return serializer
 
     def get_throttles(self):
         return [PublicReadThrottle() if self.request.method in {"GET", "HEAD", "OPTIONS"} else PublicWriteThrottle()]
@@ -127,8 +177,11 @@ class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
 
     def initial(self, request, *args, **kwargs):
         contract = MODULE_APIS[self.required_module]
-        capability = "public_create" if request.method == "POST" else "public_read"
-        if not request.tenant.has_module(self.required_module) or self.resource_type not in getattr(contract, capability):
+        available = self.resource_type in (
+            *contract.public_read,
+            *contract.public_create,
+        )
+        if not request.tenant.has_module(self.required_module) or not available:
             raise NotFound("This resource is not available to the public site.")
         return super().initial(request, *args, **kwargs)
 

@@ -1,5 +1,8 @@
 """Explicit concrete models for optional CMS resources."""
 
+from urllib.parse import urlencode
+
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
 from .models import ResourceTenantModel, TenantModel
@@ -632,14 +635,69 @@ class Locations(ResourceTenantModel):
     is_primary = models.BooleanField(default=False)
     name = models.CharField(max_length=255)
     address = models.TextField(blank=True, null=True)
-    latitude = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
-    longitude = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
+    latitude = models.DecimalField(
+        max_digits=9,
+        decimal_places=6,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(-90), MaxValueValidator(90)],
+    )
+    longitude = models.DecimalField(
+        max_digits=9,
+        decimal_places=6,
+        blank=True,
+        null=True,
+        validators=[MinValueValidator(-180), MaxValueValidator(180)],
+    )
     phone = models.CharField(max_length=255, blank=True, null=True)
+    directions = models.TextField(blank=True)
+    parking_info = models.TextField(blank=True)
+
+    @property
+    def map_destination(self):
+        if self.latitude is not None and self.longitude is not None:
+            return f"{self.latitude},{self.longitude}"
+        return (self.address or "").strip()
+
+    @property
+    def map_links(self):
+        destination = self.map_destination
+        if not destination:
+            return {}
+        links = {
+            "google": "https://www.google.com/maps/search/?"
+            + urlencode({"api": "1", "query": destination}),
+            "apple": "https://maps.apple.com/?"
+            + urlencode({"q": destination}),
+        }
+        if self.latitude is not None and self.longitude is not None:
+            links["openstreetmap"] = (
+                "https://www.openstreetmap.org/"
+                f"?mlat={self.latitude}&mlon={self.longitude}"
+                f"#map=17/{self.latitude}/{self.longitude}"
+            )
+        else:
+            links["openstreetmap"] = "https://www.openstreetmap.org/search?" + urlencode(
+                {"query": destination}
+            )
+        return links
+
+    @property
+    def directions_links(self):
+        destination = self.map_destination
+        if not destination:
+            return {}
+        return {
+            "google": "https://www.google.com/maps/dir/?"
+            + urlencode({"api": "1", "destination": destination}),
+            "apple": "https://maps.apple.com/?"
+            + urlencode({"daddr": destination, "dirflg": "d"}),
+        }
 
     class Meta:
         db_table = "cms_locations"
-        verbose_name = "locations"
-        verbose_name_plural = "locationss"
+        verbose_name = "location"
+        verbose_name_plural = "locations"
 
 
 class Leads(ResourceTenantModel):
@@ -1051,6 +1109,13 @@ class StockMovements(TenantModel):
 
     class Meta:
         db_table = "cms_stock_movements"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("stock_item", "reason", "reference"),
+                condition=~models.Q(reference=""),
+                name="cms_stock_movement_reference_unique",
+            )
+        ]
 
 
 class QuotationLines(TenantModel):

@@ -139,7 +139,39 @@ RESOURCE_FIELD_OVERRIDES = {
     "albums": (_field("name", required=True), _DESCRIPTION, _URL),
     "gallery-items": (_field("name", required=True), _URL, _field("alt_text"), _DESCRIPTION),
     "projects": (_field("name", required=True), _DESCRIPTION, _URL, _STATUS),
-    "locations": (_field("name", required=True), _field("address", type="textarea"), _field("latitude", type="number"), _field("longitude", type="number"), _PHONE),
+    "locations": (
+        _field("name", required=True),
+        _field("image", type="url"),
+        _field(
+            "address",
+            type="textarea",
+            help_text="The full visitor-facing street address.",
+        ),
+        _field(
+            "latitude",
+            type="number",
+            help_text="Optional precise map coordinate, from -90 to 90.",
+        ),
+        _field(
+            "longitude",
+            type="number",
+            help_text="Optional precise map coordinate, from -180 to 180.",
+        ),
+        _PHONE,
+        _field(
+            "directions",
+            type="textarea",
+            help_text="Helpful landmarks or arrival instructions for visitors.",
+        ),
+        _field(
+            "parking_info",
+            label="Parking and access",
+            type="textarea",
+            help_text="Parking, entrance, accessibility, or public transport details.",
+        ),
+        _field("opening_hours", type="json"),
+        _field("is_primary", label="Primary location", type="boolean"),
+    ),
     "leads": (_field("name", required=True), _EMAIL, _PHONE, _field("company"), _STATUS, _NOTES),
     "pipelines": (_field("name", required=True), _field("stages", type="json"), _STATUS),
     "quote-requests": (_field("name", required=True), _EMAIL, _field("requirements", type="textarea"), _STATUS),
@@ -469,6 +501,35 @@ CANONICAL_RESOURCE_PATHS = {
 }
 
 
+PUBLIC_CREATE_FIELDS = {
+    ("contact_management", "inquiries"): {"name", "email", "phone", "message", "source"},
+    ("analytics", "events"): {"event_name", "occurred_at", "source", "metadata", "session_id", "path", "visitor_id"},
+    ("notifications", "subscriptions"): {"email", "channel", "preferences"},
+    ("orders", "orders"): {"customer", "items", "shipping_address"},
+    ("payments", "payment-requests"): {"order_id", "amount", "currency"},
+    ("booking", "appointments"): {"customer", "date", "start_time", "service", "notes"},
+    ("reviews", "reviews"): {"author", "rating", "comment", "service"},
+    ("membership", "memberships"): {"customer", "plan", "date"},
+    ("crm", "leads"): {"name", "email", "phone", "company", "notes"},
+    ("quotation", "quote-requests"): {"name", "email", "requirements"},
+    ("subscription", "subscriptions"): {"customer", "plan", "date"},
+    ("events", "registrations"): {"event", "attendee", "email"},
+    ("admissions", "applications"): {"applicant", "program", "email", "notes"},
+    ("property_listings", "property-inquiries"): {"name", "email", "phone", "property", "notes"},
+}
+
+
+PUBLIC_READ_HIDDEN_FIELDS = {
+    ("contact_management", "forms"): {"recipient_email"},
+    ("seo_management", "redirects"): {"hit_count"},
+    ("team_management", "departments"): {"manager_email"},
+    ("product_catalog", "products"): {"cost_price"},
+    ("payments", "payment-methods"): {"configuration"},
+    ("reviews", "reviews"): {"customer"},
+    ("offers", "offers"): {"usage_count"},
+}
+
+
 def module_api_payload(module_key, *, public=False, request=None):
     contract = MODULE_APIS[module_key]
     resources = []
@@ -494,6 +555,19 @@ def module_api_payload(module_key, *, public=False, request=None):
                 )
                 if has_tenant_action(request, canonical_path, action)
             ]
+        fields = resource_fields(module_key, resource)
+        public_create_fields = PUBLIC_CREATE_FIELDS.get(
+            (module_key, resource), set()
+        )
+        if public:
+            hidden_fields = PUBLIC_READ_HIDDEN_FIELDS.get(
+                (module_key, resource), set()
+            )
+            fields = tuple(field for field in fields if field.key not in hidden_fields)
+            if resource not in contract.public_read:
+                fields = tuple(
+                    field for field in fields if field.key in public_create_fields
+                )
         resources.append(
             {
                 "key": resource,
@@ -510,15 +584,26 @@ def module_api_payload(module_key, *, public=False, request=None):
                 ),
                 "public_read": resource in contract.public_read,
                 "public_create": resource in contract.public_create,
-                "fields": [asdict(field) for field in resource_fields(module_key, resource)],
-                "line_items": resource_line_items(module_key, resource),
-                "support": resource_support(module_key, resource),
+                "fields": [asdict(field) for field in fields],
+                "public_create_fields": sorted(public_create_fields),
+                "line_items": (
+                    None if public else resource_line_items(module_key, resource)
+                ),
+                "support": None if public else resource_support(module_key, resource),
                 "workflow": [
                     {"value": value, "label": label}
                     for value, label in resource_workflow(module_key, resource)
                 ],
-                "actions": ["publish", "unpublish", "archive"]
-                + [f"set-{value}" for value, _ in resource_workflow(module_key, resource)],
+                "actions": (
+                    (["list", "retrieve"] if resource in contract.public_read else [])
+                    + (["create"] if resource in contract.public_create else [])
+                    if public
+                    else ["publish", "unpublish", "archive"]
+                    + [
+                        f"set-{value}"
+                        for value, _ in resource_workflow(module_key, resource)
+                    ]
+                ),
                 "allowed_actions": allowed_actions,
             }
         )

@@ -6,6 +6,7 @@ from uuid import uuid4
 from django.db import transaction
 from django.utils import timezone
 from django.utils.text import slugify
+from rest_framework.exceptions import ValidationError
 
 from .audit import record_activity
 from .models import CmsWorkflowLink
@@ -90,18 +91,47 @@ def _payment_for(source_path, source, amount, *, order=None, relation="payment")
 
 
 def _mark_order_paid(order, request):
+    allocations = []
+    requested_by_stock = {}
+    for line in order.line_items.select_related("product", "variant"):
+        stock_query = StockItems.objects
+        if line.variant_id:
+            stock_item = stock_query.filter(variant=line.variant).order_by("pk").first()
+        elif line.product_id:
+            stock_item = stock_query.filter(product=line.product).order_by("pk").first()
+        else:
+            stock_item = None
+        if stock_item:
+            allocations.append((line, stock_item.pk))
+            requested_by_stock[stock_item.pk] = (
+                requested_by_stock.get(stock_item.pk, Decimal("0"))
+                + Decimal(line.quantity)
+            )
+
+    locked_stock = {
+        stock.pk: stock
+        for stock in StockItems.objects.select_for_update()
+        .filter(pk__in=requested_by_stock)
+        .order_by("pk")
+    }
+    for stock_id, requested in requested_by_stock.items():
+        available = locked_stock[stock_id].quantity or Decimal("0")
+        if requested > available:
+            raise ValidationError(
+                {
+                    "stock": (
+                        f"Insufficient stock for {locked_stock[stock_id].name}: "
+                        f"{available} available, {requested} required."
+                    )
+                }
+            )
+
     if order.operational_status != "paid":
         order.operational_status = "paid"
         order.save(update_fields=("operational_status", "updated_at"))
         record_activity(request, "orders", order, "payment_confirmed")
-    for line in order.line_items.select_related("product", "variant"):
-        stock_item = None
-        if line.variant_id:
-            stock_item = StockItems.objects.filter(variant=line.variant).first()
-        if stock_item is None and line.product_id:
-            stock_item = StockItems.objects.filter(product=line.product).first()
-        if not stock_item:
-            continue
+    for line, stock_id in allocations:
+        stock_item = locked_stock[stock_id]
         reference = order.order_number or order.slug
         movement, created = StockMovements.objects.get_or_create(
             stock_item=stock_item,
