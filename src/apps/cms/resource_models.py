@@ -632,8 +632,8 @@ class Locations(ResourceTenantModel):
     is_primary = models.BooleanField(default=False)
     name = models.CharField(max_length=255)
     address = models.TextField(blank=True, null=True)
-    latitude = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
-    longitude = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
+    latitude = models.DecimalField(max_digits=9, decimal_places=6, blank=True, null=True)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6, blank=True, null=True)
     phone = models.CharField(max_length=255, blank=True, null=True)
 
     class Meta:

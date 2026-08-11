@@ -99,6 +99,12 @@ class TenantAwareAdminTests(SimpleTestCase):
         )
         self.assertIn("featured_image", {field.name for field in Page._meta.fields})
 
+    def test_location_coordinates_preserve_map_pin_precision(self):
+        locations = resource_model("location_management", "locations")
+
+        self.assertEqual(locations._meta.get_field("latitude").decimal_places, 6)
+        self.assertEqual(locations._meta.get_field("longitude").decimal_places, 6)
+
 
 @override_settings(CMS_BASE_DOMAIN="yourcms.test")
 class TenantIsolationAPITests(TransactionTestCase):
