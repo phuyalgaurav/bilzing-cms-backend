@@ -1,68 +1,35 @@
-# Canonical tenant admin frontend specification
+# Canonical tenant admin frontend contract
 
-Build and maintain exactly one admin-frontend repository. Tenant provisioning never generates or forks application source code. It creates a configured deployment of this repository for one tenant.
+Bilzing CMS maintains one Next.js repository for every tenant. Provisioning
+creates configured deployments; it never generates module source, forks a
+tenant repository, or creates tenant-specific branches.
 
-## Required stack
+## Runtime contract
 
-- Next.js App Router with TypeScript
-- Tailwind CSS
-- Accessible component primitives
-- JWT authentication against the Django API
-- Runtime tenant branding loaded from Django
-
-The application must not contain tenant names, domains, colors, logos, API URLs, or tenant keys in source code.
-
-## Deployment inputs
-
-Every deployment receives these variables:
+Each deployment receives:
 
 | Variable | Purpose |
 | --- | --- |
-| `NEXT_PUBLIC_TENANT_KEY` | Immutable tenant identifier sent as `X-Tenant-Key`. |
-| `NEXT_PUBLIC_API_URL` | Base URL of the shared Django backend. |
-| `CMS_API_INTERNAL_URL` | Optional server-only Django URL used by Next.js auth routes in private/Docker networks. |
-| `NEXT_PUBLIC_ADMIN_THEME` | JSON fallback containing the theme captured when the deployment was created. |
+| `NEXT_PUBLIC_TENANT_KEY` | Immutable request tenant sent as `X-Tenant-Key`. |
+| `NEXT_PUBLIC_API_URL` | Browser-facing shared Django backend. |
+| `CMS_API_INTERNAL_URL` | Optional server-only backend URL for Docker/private networking. |
+| `NEXT_PUBLIC_ADMIN_THEME` | JSON theme fallback captured at deployment. |
+| `NEXT_PUBLIC_ENABLED_MODULES` | JSON module-list fallback. |
+| `NEXT_PUBLIC_MODULE_PRESET` | Preset fallback. |
 
-On application startup, fetch the current configuration from:
+The app refetches public runtime configuration from:
 
 ```http
-GET {NEXT_PUBLIC_API_URL}/api/v1/tenant-config/
-X-Tenant-Key: {NEXT_PUBLIC_TENANT_KEY}
+GET /api/v1/tenant-config/
+X-Tenant-Key: <deployment tenant key>
 ```
 
-The response is public branding metadata, not credentials:
+It must reject a response whose tenant key differs from the immutable
+deployment key.
 
-```json
-{
-  "tenant_key": "acme",
-  "name": "Acme Corporation",
-  "admin_theme": {
-    "brand_name": "Acme Content Studio",
-    "logo_url": "https://cdn.example.com/acme/logo.svg",
-    "favicon_url": "https://cdn.example.com/acme/favicon.ico",
-    "primary_color": "#2563eb",
-    "secondary_color": "#0f172a",
-    "accent_color": "#f59e0b",
-    "background_color": "#f8fafc",
-    "surface_color": "#ffffff",
-    "text_color": "#0f172a",
-    "muted_text_color": "#64748b",
-    "font_family": "Inter",
-    "heading_font_family": "Inter",
-    "border_radius": "0.75rem",
-    "sidebar_position": "left",
-    "sidebar_style": "solid",
-    "login_background_url": "https://cdn.example.com/acme/login.webp",
-    "support_url": "https://support.example.com/acme"
-  }
-}
-```
+## Theme
 
-Treat the JSON object as extensible. Unknown keys must be ignored. Missing keys must fall back to the application’s neutral default theme. Convert validated color and layout values into CSS custom properties at the root layout; do not generate tenant-specific Tailwind builds.
-
-The Django Admin editor is prefilled with every supported key. New tenants use
-the neutral values below, and the migration adds missing keys to existing
-tenants without overwriting their custom values:
+Supported keys:
 
 ```json
 {
@@ -75,7 +42,7 @@ tenants without overwriting their custom values:
   "background_color": "#f5f6f8",
   "surface_color": "#ffffff",
   "text_color": "#171717",
-  "muted_text_color": "#737373",
+  "muted_text_color": "#666666",
   "font_family": "Geist",
   "heading_font_family": "Geist",
   "border_radius": "0.75rem",
@@ -86,125 +53,95 @@ tenants without overwriting their custom values:
 }
 ```
 
-| Key | What it changes |
-| --- | --- |
-| `brand_name` | Product name shown on login, in the sidebar, and in the browser title. |
-| `logo_url` | Login and sidebar logo; empty uses the built-in icon/initial. |
-| `favicon_url` | Browser-tab icon; empty uses the bundled favicon. |
-| `primary_color` | Buttons, active navigation, links, and focus rings. |
-| `secondary_color` | Secondary brand surface and account avatar. |
-| `accent_color` | Accent surfaces and highlights. |
-| `background_color` | Application page background. |
-| `surface_color` | Cards, header, dialogs, and solid sidebar. |
-| `text_color` | Main text color. |
-| `muted_text_color` | Supporting labels and descriptions. |
-| `font_family` | Body font name; the font must be available to the browser. |
-| `heading_font_family` | Heading font name; the font must be available to the browser. |
-| `border_radius` | Corner radius using `px`, `rem`, or `em`. |
-| `sidebar_position` | `left` or `right` on desktop. |
-| `sidebar_style` | `solid` card surface or `soft` muted surface. |
-| `login_background_url` | Optional login and invitation background image. |
-| `support_url` | Optional support link; hidden when empty. |
+Colors, URLs, fonts, radius, and layout choices are validated before applying
+CSS variables. Invalid/missing values fall back to the neutral theme. Unknown
+keys are ignored.
 
-## Authentication contract
+## Authentication
 
-Login:
+Next.js server routes proxy login, refresh, logout, invitation, and password
+recovery. Access tokens are held in application memory; the refresh token uses
+an HTTP-only SameSite cookie and is Secure in production.
 
-```http
-POST /api/v1/auth/token/
-Content-Type: application/json
-X-Tenant-Key: {tenant key}
-
-{"email":"admin@example.com","password":"..."}
-```
-
-Store the short-lived access token in memory. Keep the refresh token in the most secure storage supported by the final frontend architecture. Every authenticated API request must include:
-
-```http
-Authorization: Bearer {access token}
-X-Tenant-Key: {tenant key}
-```
-
-Support these authentication routes:
+Supported routes:
 
 - `/login`
-- `/invite?token=...` for employees using `POST /api/v1/auth/invitations/accept/`
-- `/forgot-password` using `POST /api/v1/auth/password-reset/`
-- `/reset-password?token=...` using `POST /api/v1/auth/password-reset/confirm/`
-- automatic access-token refresh using `POST /api/v1/auth/token/refresh/`
-- logout that clears all local authentication state
+- `/invite?token=…`
+- `/forgot-password`
+- `/reset-password?token=…`
+- `/profile`
 
-Never allow a tenant key from a JWT, URL, browser storage, or API response to replace the deployment’s `NEXT_PUBLIC_TENANT_KEY`.
+Every backend call includes the immutable tenant header. A browser value, JWT
+claim, URL parameter, or API response must never replace it.
 
-## Admin features
+## Resource discovery
 
-Implement these tenant-scoped sections:
+After authentication, load `GET /api/v1/admin/modules/`. It provides:
 
-- Dashboard
-- Pages
-- Posts
-- Navigation
-- Media
-- Tenant members and roles when the backend endpoint becomes available
-- Profile and session controls
+- enabled modules/resources;
+- canonical endpoints;
+- field types and relationships;
+- line-item/support contracts;
+- lifecycle/workflow actions;
+- user-specific `allowed_actions`.
 
-Use the API operations and role requirements in [api_endpoints.md](./api_endpoints.md). Hide controls the current JWT role cannot use, while still treating backend `403` responses as authoritative.
+The admin must not use old `/modules/<module>/<resource>/` routes or build one
+generic JSON form. Resource experiences can improve presentation, but backend
+contracts remain authoritative.
 
-Editors must be able to work with structured JSON content without editing raw application code. Pages and posts need draft/published state, preview affordances, validation errors, loading states, empty states, and destructive-action confirmation.
+## Required product capabilities
 
-## Repository structure
+- Customizable dashboard.
+- Pages, posts, menus, and media library.
+- Members and roles for Super Admins.
+- Every enabled optional module.
+- Concrete create/edit forms with media and relationship pickers.
+- Public lifecycle actions and domain workflow actions.
+- Search, filters, ordering, pagination, empty/loading/error states.
+- Bulk operations, CSV import/export when allowed.
+- Internal tags, notes, attachments, and activity.
+- Connected line items and support records.
+- Clear structured handling of backend validation and rate limits.
+- Accessible keyboard/focus behavior, mobile layouts, and reduced motion.
 
-```text
-admin-frontend/
-├── app/
-│   ├── (auth)/login/page.tsx
-│   ├── invite/page.tsx
-│   └── (dashboard)/
-│       ├── layout.tsx
-│       ├── page.tsx
-│       ├── pages/
-│       ├── posts/
-│       ├── navigation/
-│       └── media/
-├── components/
-│   ├── admin-shell/
-│   ├── content-editor/
-│   └── ui/
-├── lib/
-│   ├── api-client.ts
-│   ├── auth.ts
-│   ├── tenant-config.ts
-│   └── theme.ts
-├── public/
-├── package.json
-└── package-lock.json
+Technical website/setup tools belong in Settings. Daily business workflows
+belong in the primary navigation.
+
+## Local deployment
+
+The backend worker copies canonical source into a disposable tenant directory,
+excluding `.git`, `.next`, `node_modules`, and local environment files. It
+writes tenant configuration, runs `npm ci`, starts the configured dev command
+on an available port, and stores the URL.
+
+Generated workspaces are not development sources. Update the canonical
+repository, then redeploy.
+
+## Vercel deployment
+
+Production creates/reuses `<VERCEL_PROJECT_PREFIX>-<tenant-key>`, upserts tenant
+environment values, attaches the custom domain, and forces a production
+deployment from the current `main` head using the numeric GitHub repository ID.
+Cloudflare DNS is created only after Vercel accepts the deployment.
+
+## Standalone demo mode
+
+`NEXT_PUBLIC_DEMO_MODE=true`, or the absence of an API URL, enables browser-
+local demo mode. It must expose every module, realistic contracts/data, CRUD,
+workflow actions, members, context tools, and uploads without a backend. Demo
+state is stored in localStorage and is not production persistence.
+
+## Verification
+
+Before using the repository for tenant deployment:
+
+```bash
+npm ci
+npm run lint
+npm run typecheck
+npm run build
 ```
 
-`npm run dev -- --hostname 0.0.0.0 --port <port>` must start the development server. A committed `package-lock.json` is required so local tenant provisioning can use `npm ci` reproducibly.
-
-## Local deployment behavior
-
-The backend mounts this canonical repository read-only. When a tenant is created with **Provision admin frontend** enabled, Celery:
-
-1. Copies the source into `.admin-deployments/<tenant-key>/` without `.git`, `.next`, `node_modules`, or existing local environment files.
-2. Writes `.env.local` and `tenant-admin-config.json` for that tenant.
-3. Runs `npm ci`.
-4. Starts a dedicated development process on an available port from 3000 through 3099.
-5. Stores the resulting local URL on `TenantSite.admin_frontend_url`.
-
-These workspaces are disposable build artifacts. Developers only edit the canonical repository.
-
-## Production deployment behavior
-
-Production provisioning creates or reuses a Vercel project named `<VERCEL_PROJECT_PREFIX>-<tenant-key>`, using the configured `ADMIN_PANEL_REPOSITORY` GitHub repository ID and the current head of its `main` branch. This must be the numeric GitHub ID, not a repository URL or `owner/repository` value; `phuyalgaurav/bilzing-cms-admin` is `1326453179`. The Vercel GitHub App for the team owning `VERCEL_TEAM_ID` must also have access to that repository. Every Create or Redeploy operation forces a new **production** deployment from that branch head. When managed Cloudflare DNS succeeds, the tenant's configured custom domain is stored as its admin URL; the generated `vercel.app` URL remains deployment metadata only.
-
-## Acceptance criteria
-
-- One source repository supports every tenant.
-- No tenant-specific source branch or Git repository is created.
-- A deployment cannot access another tenant by changing browser state or URL parameters.
-- Branding changes in Django are reflected after the runtime configuration is refetched.
-- The interface remains usable when optional theme properties are absent.
-- All pages have loading, error, empty, and permission-denied states.
-- Keyboard navigation, visible focus, semantic labels, reduced motion, and mobile layouts are supported.
-- `npm run build`, type checking, linting, and frontend tests pass before the canonical repository is connected to automatic provisioning.
+Also verify login/refresh, tenant mismatch rejection, module discovery, one
+public lifecycle flow, one operational workflow, media upload/picker, related
+record creation, rate-limit UI, and demo mode in a browser.

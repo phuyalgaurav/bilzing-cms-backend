@@ -52,17 +52,18 @@ def _tenant_member_emails(tenant_key):
 
 
 def _delete_tenant_storage(tenant_key, names):
-    for name in names:
-        default_storage.delete(name)
+    with tenant_context(tenant_key):
+        for name in names:
+            default_storage.delete(name)
 
-    # R2 objects are namespaced by tenant. Remove orphaned uploads as well as
-    # files currently referenced by CMS records.
-    connection = getattr(default_storage, "connection", None)
-    bucket_name = getattr(default_storage, "bucket_name", None)
-    if connection is not None and bucket_name:
-        connection.Bucket(bucket_name).objects.filter(
-            Prefix=f"tenants/{tenant_key}/"
-        ).delete()
+        # R2 objects are namespaced by tenant. Remove orphaned uploads as well as
+        # files currently referenced by CMS records.
+        connection = getattr(default_storage, "connection", None)
+        bucket_name = getattr(default_storage, "bucket_name", None)
+        if connection is not None and bucket_name:
+            connection.Bucket(bucket_name).objects.filter(
+                Prefix=f"tenants/{tenant_key}/"
+            ).delete()
 
 
 def _delete_tenant_database(tenant_key):

@@ -53,6 +53,7 @@ class TenantSite(TimeAuditModel):
         blank=True,
         choices=(("local", "Local development"), ("vercel", "Vercel")),
     )
+    admin_deployment_domain = models.CharField(max_length=253, blank=True)
     is_active = models.BooleanField(default=True)
 
     class Meta:

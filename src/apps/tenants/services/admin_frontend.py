@@ -1,7 +1,11 @@
 from django.conf import settings
 
 from .local_admin import delete_tenant_admin_locally, deploy_tenant_admin_locally
-from .vercel import delete_tenant_admin_from_vercel, deploy_tenant_admin_to_vercel
+from .vercel import (
+    delete_tenant_admin_from_vercel,
+    deploy_tenant_admin_to_vercel,
+    remove_tenant_admin_domain_from_vercel,
+)
 
 
 class AdminFrontendConfigurationError(RuntimeError):
@@ -47,4 +51,14 @@ def delete_tenant_admin(tenant):
         return delete_tenant_admin_locally(tenant.tenant_key)
     if provider != "vercel":
         raise AdminFrontendConfigurationError("Unknown admin deployment provider")
-    return delete_tenant_admin_from_vercel(tenant.tenant_key, tenant.domain)
+    domain = tenant.admin_deployment_domain or tenant.domain
+    return delete_tenant_admin_from_vercel(tenant.tenant_key, domain)
+
+
+def remove_previous_tenant_admin_domain(tenant, domain):
+    if not domain:
+        return None
+    provider = tenant.admin_deployment_provider or settings.ADMIN_PANEL_DEPLOYMENT_MODE
+    if provider == "vercel":
+        return remove_tenant_admin_domain_from_vercel(tenant.tenant_key, domain)
+    return None

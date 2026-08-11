@@ -15,7 +15,7 @@ services:
     build:
       context: .
       dockerfile: compose/Dockerfile
-    command: ["python", "src/manage.py", "test", "apps.cms.tests", "apps.tenants.tests"]
+    command: ["python", "src/manage.py", "test", "apps.base.tests", "apps.users.tests", "apps.tenants.tests", "apps.cms.tests"]
     env_file: env/.env.test
     environment:
       TENANT_DATABASE_DIR: /tmp/test-tenants

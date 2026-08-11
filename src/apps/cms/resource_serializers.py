@@ -62,8 +62,32 @@ class ResourceSerializerMixin:
 
     def validate(self, attrs):
         model = self.Meta.model
-        if attrs.get("status") == model.STATUS_PUBLISHED and not attrs.get("published_at"):
+        if (
+            self.instance is not None
+            and "operational_status" in attrs
+            and attrs["operational_status"]
+            != getattr(self.instance, "operational_status", None)
+        ):
+            raise serializers.ValidationError(
+                {
+                    "operational_status": (
+                        "Use the record workflow action to change this status."
+                    )
+                }
+            )
+        current_status = getattr(self.instance, "status", model.STATUS_DRAFT)
+        status = attrs.get("status", current_status)
+        attrs["visibility"] = (
+            model.VISIBILITY_PUBLIC
+            if status == model.STATUS_PUBLISHED
+            else model.VISIBILITY_PRIVATE
+        )
+        if status == model.STATUS_PUBLISHED and not attrs.get(
+            "published_at", getattr(self.instance, "published_at", None)
+        ):
             attrs["published_at"] = timezone.now()
+        elif status != model.STATUS_PUBLISHED:
+            attrs["published_at"] = None
         return attrs
 
     def create(self, validated_data):
@@ -212,12 +236,6 @@ class WarehousesSerializer(ResourceSerializerMixin, serializers.ModelSerializer)
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
 
-class OrdersSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
-    class Meta:
-        model = Orders
-        fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
-
 class PaymentMethodsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
         model = PaymentMethods
@@ -309,10 +327,32 @@ class ProjectsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
         read_only_fields = ("id", "created_at", "updated_at")
 
 class LocationsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    map_links = serializers.ReadOnlyField()
+    directions_links = serializers.ReadOnlyField()
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        latitude = attrs.get("latitude", getattr(self.instance, "latitude", None))
+        longitude = attrs.get("longitude", getattr(self.instance, "longitude", None))
+        if (latitude is None) != (longitude is None):
+            raise serializers.ValidationError(
+                {
+                    "latitude": "Enter both latitude and longitude, or leave both blank.",
+                    "longitude": "Enter both latitude and longitude, or leave both blank.",
+                }
+            )
+        return attrs
+
     class Meta:
         model = Locations
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = (
+            "id",
+            "created_at",
+            "updated_at",
+            "map_links",
+            "directions_links",
+        )
 
 class LeadsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -329,18 +369,6 @@ class PipelinesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
 class QuoteRequestsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
         model = QuoteRequests
-        fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
-
-class QuotationsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
-    class Meta:
-        model = Quotations
-        fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
-
-class InvoicesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
-    class Meta:
-        model = Invoices
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
 
@@ -482,7 +510,6 @@ RESOURCE_SERIALIZERS = {
     ('inventory', 'stock-items'): StockItemsSerializer,
     ('inventory', 'suppliers'): SuppliersSerializer,
     ('inventory', 'warehouses'): WarehousesSerializer,
-    ('orders', 'orders'): OrdersSerializer,
     ('payments', 'payment-methods'): PaymentMethodsSerializer,
     ('payments', 'payment-requests'): PaymentRequestsSerializer,
     ('delivery', 'delivery-zones'): DeliveryZonesSerializer,
@@ -502,8 +529,6 @@ RESOURCE_SERIALIZERS = {
     ('crm', 'leads'): LeadsSerializer,
     ('crm', 'pipelines'): PipelinesSerializer,
     ('quotation', 'quote-requests'): QuoteRequestsSerializer,
-    ('quotation', 'quotations'): QuotationsSerializer,
-    ('invoice', 'invoices'): InvoicesSerializer,
     ('subscription', 'plans'): SubscriptionPlansSerializer,
     ('subscription', 'subscriptions'): RecurringSubscriptionsSerializer,
     ('events', 'events'): EventsSerializer,
@@ -572,9 +597,33 @@ class StockMovementsSerializer(serializers.ModelSerializer):
         model = StockMovements
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
+        validators = []
+
+    def validate(self, attrs):
+        stock_item = attrs.get("stock_item", getattr(self.instance, "stock_item", None))
+        reason = attrs.get("reason", getattr(self.instance, "reason", ""))
+        reference = attrs.get("reference", getattr(self.instance, "reference", ""))
+        if reference and stock_item:
+            existing = StockMovements.objects.filter(
+                stock_item=stock_item,
+                reason=reason,
+                reference=reference,
+            )
+            if self.instance:
+                existing = existing.exclude(pk=self.instance.pk)
+            if existing.exists():
+                raise serializers.ValidationError(
+                    {"reference": "This stock movement has already been recorded."}
+                )
+        return attrs
 
     def _adjust_stock(self, stock_item, delta):
-        stock_item.quantity = (stock_item.quantity or Decimal("0")) + Decimal(delta)
+        next_quantity = (stock_item.quantity or Decimal("0")) + Decimal(delta)
+        if next_quantity < 0:
+            raise serializers.ValidationError(
+                {"quantity_delta": "This movement would make stock negative."}
+            )
+        stock_item.quantity = next_quantity
         stock_item.save(update_fields=("quantity", "updated_at"))
 
     def create(self, validated_data):

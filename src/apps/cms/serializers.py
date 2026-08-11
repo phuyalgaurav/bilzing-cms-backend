@@ -2,6 +2,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core import signing
 from django.db import transaction
+from django.utils.crypto import constant_time_compare
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
@@ -9,8 +10,13 @@ from rest_framework_simplejwt.serializers import (
     TokenRefreshSerializer,
 )
 from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.token_blacklist.models import (
+    BlacklistedToken,
+    OutstandingToken,
+)
 
 from apps.tenants.services.account_email import (
+    password_reset_version,
     send_member_invitation,
     send_member_password_reset,
 )
@@ -30,6 +36,11 @@ from .models import (
 )
 
 User = get_user_model()
+
+
+def revoke_refresh_tokens(user):
+    for outstanding in OutstandingToken.objects.using("default").filter(user=user):
+        BlacklistedToken.objects.using("default").get_or_create(token=outstanding)
 
 
 class CmsTagSerializer(serializers.ModelSerializer):
@@ -222,20 +233,30 @@ class AcceptTenantInvitationSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 "The invited tenant member is not active."
             )
+        if User.objects.using("default").filter(email__iexact=member.email).exists():
+            raise serializers.ValidationError(
+                "This invitation has already been accepted. Sign in instead."
+            )
         validate_password(attrs["password"], user=User(email=member.email))
         attrs["member"] = member
         return attrs
 
     def save(self):
         member = self.validated_data["member"]
-        user, _ = User.objects.using("default").get_or_create(
-            email=member.email.lower()
-        )
-        user.set_password(self.validated_data["password"])
-        user.is_active = True
-        user.save(
-            using="default", update_fields=["password", "is_active", "updated_at"]
-        )
+        with transaction.atomic(using="default"):
+            user, created = User.objects.using("default").get_or_create(
+                email=member.email.lower()
+            )
+            if not created:
+                raise serializers.ValidationError(
+                    "This invitation has already been accepted. Sign in instead."
+                )
+            user.set_password(self.validated_data["password"])
+            user.is_active = True
+            user.save(
+                using="default",
+                update_fields=["password", "is_active", "updated_at"],
+            )
         refresh = RefreshToken.for_user(user)
         refresh["tenant_key"] = self.context["request"].tenant_id
         refresh["role"] = member.role
@@ -292,6 +313,12 @@ class TenantPasswordResetConfirmSerializer(serializers.Serializer):
         )
         if not member or not user:
             raise serializers.ValidationError("This CMS account is not active.")
+        if not constant_time_compare(
+            payload.get("credential_version", ""), password_reset_version(user)
+        ):
+            raise serializers.ValidationError(
+                "The password reset link is invalid or has already been used."
+            )
         validate_password(attrs["password"], user=user)
         attrs["user"] = user
         return attrs
@@ -300,4 +327,5 @@ class TenantPasswordResetConfirmSerializer(serializers.Serializer):
         user = self.validated_data["user"]
         user.set_password(self.validated_data["password"])
         user.save(using="default", update_fields=["password", "updated_at"])
+        revoke_refresh_tokens(user)
         return user

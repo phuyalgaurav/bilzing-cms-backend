@@ -4,26 +4,9 @@ from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, viewsets
 from rest_framework.permissions import AllowAny, IsAuthenticated
 
-from .models import Config
-from .tasks import test_celery
-
-
-@never_cache
-def ping_view(request):
-    """Ping the server"""
-    pong_count = Config.objects.all().count()
-    return HttpResponse(f"pong {pong_count}")
-
-
 @never_cache
 def health_view(request):
     return HttpResponse("ok", content_type="text/plain")
-
-
-@never_cache
-def test_celery_view(request):
-    celery_says = test_celery.apply()
-    return HttpResponse(f"{celery_says.result}")
 
 
 class BasePrivateModelViewSet(viewsets.ModelViewSet):

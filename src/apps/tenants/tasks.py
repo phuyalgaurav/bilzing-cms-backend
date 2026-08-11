@@ -8,7 +8,11 @@ from config.celery import app
 from .context import tenant_context
 from .databases import register_tenant_database
 from .models import DeploymentLog, TenantSite
-from .services.admin_frontend import delete_tenant_admin, deploy_tenant_admin
+from .services.admin_frontend import (
+    delete_tenant_admin,
+    deploy_tenant_admin,
+    remove_previous_tenant_admin_domain,
+)
 
 BUILTIN_ROLE_POLICIES = {
     role: sorted(default_permissions(role))
@@ -129,11 +133,13 @@ def provision_tenant_task(self, tenant_site_id):
         deployment = deploy_tenant_admin(tenant)
         tenant.admin_frontend_url = deployment["url"]
         tenant.admin_deployment_provider = deployment["provider"]
+        tenant.admin_deployment_domain = deployment.get("domain", "")
         tenant.save(
             using="default",
             update_fields=[
                 "admin_frontend_url",
                 "admin_deployment_provider",
+                "admin_deployment_domain",
                 "updated_at",
             ],
         )
@@ -161,14 +167,20 @@ def redeploy_tenant_admin_task(self, tenant_site_id):
         message="Admin frontend redeployment started",
     )
     try:
+        previous_domain = tenant.admin_deployment_domain
         deployment = deploy_tenant_admin(tenant)
+        deployed_domain = deployment.get("domain", "")
+        if previous_domain and previous_domain != deployed_domain:
+            remove_previous_tenant_admin_domain(tenant, previous_domain)
         tenant.admin_frontend_url = deployment["url"]
         tenant.admin_deployment_provider = deployment["provider"]
+        tenant.admin_deployment_domain = deployed_domain
         tenant.save(
             using="default",
             update_fields=[
                 "admin_frontend_url",
                 "admin_deployment_provider",
+                "admin_deployment_domain",
                 "updated_at",
             ],
         )
@@ -199,11 +211,13 @@ def delete_tenant_admin_task(self, tenant_site_id):
         delete_tenant_admin(tenant)
         tenant.admin_frontend_url = ""
         tenant.admin_deployment_provider = ""
+        tenant.admin_deployment_domain = ""
         tenant.save(
             using="default",
             update_fields=[
                 "admin_frontend_url",
                 "admin_deployment_provider",
+                "admin_deployment_domain",
                 "updated_at",
             ],
         )

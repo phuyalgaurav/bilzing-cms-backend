@@ -63,6 +63,7 @@ services:
     restart: unless-stopped
     env_file: ${ENV_FILE:-.env}
     command: ["celery", "-A", "config", "worker", "--loglevel=INFO", "--concurrency=2"]
+    user: "10001:10001"
     working_dir: /app/src
     volumes:
       - tenant_data:/app/src/tenants
@@ -78,7 +79,8 @@ services:
       dockerfile: compose/Dockerfile
     restart: unless-stopped
     env_file: ${ENV_FILE:-.env}
-    command: ["celery", "-A", "config", "beat", "--loglevel=INFO"]
+    command: ["celery", "-A", "config", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+    user: "10001:10001"
     working_dir: /app/src
     volumes:
       - tenant_data:/app/src/tenants

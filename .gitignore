@@ -18,4 +18,5 @@ src/tenants/
 src/media/
 certs/
 .admin-deployments/
-*.DS_Store
+graphify-out/
+.DS_Store

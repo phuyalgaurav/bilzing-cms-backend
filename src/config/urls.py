@@ -45,7 +45,6 @@ urlpatterns = [
     ),
 ] + [
     path("", include("apps.base.urls")),
-    path("users/", include("apps.users.urls")),
 ]
 
 if "debug_toolbar" in settings.INSTALLED_APPS:
