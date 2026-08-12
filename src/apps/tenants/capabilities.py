@@ -57,3 +57,27 @@ def public_resource_allowed(tenant, module_key, resource, capability):
         return True
     selected = module.get(capability)
     return isinstance(selected, list) and resource in selected
+
+
+def public_request_allowed(tenant, module_key, resource, method):
+    """Apply overrides without replacing DRF's 405 response for unsupported verbs."""
+    from apps.cms.module_api import MODULE_APIS
+
+    contract = MODULE_APIS[module_key]
+    platform_read = resource in contract.public_read
+    platform_create = resource in contract.public_create
+    if method == "OPTIONS":
+        return (
+            platform_read
+            and public_resource_allowed(tenant, module_key, resource, "read")
+        ) or (
+            platform_create
+            and public_resource_allowed(tenant, module_key, resource, "create")
+        )
+    if method in {"GET", "HEAD"}:
+        return not platform_read or public_resource_allowed(
+            tenant, module_key, resource, "read"
+        )
+    return not platform_create or public_resource_allowed(
+        tenant, module_key, resource, "create"
+    )

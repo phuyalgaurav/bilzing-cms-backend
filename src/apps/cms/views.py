@@ -15,7 +15,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.tenants.modules import MODULE_CATALOG
-from apps.tenants.capabilities import public_resource_allowed
+from apps.tenants.capabilities import public_request_allowed, public_resource_allowed
 
 from .audit import delete_record_context, record_activity
 from .analytics import analytics_summary
@@ -844,9 +844,8 @@ class TenantModelViewSet(viewsets.ModelViewSet):
 
             raise NotFound("This module is not enabled for the tenant.")
         if not (request.user and request.user.is_authenticated):
-            capability = "read" if request.method in {"GET", "HEAD", "OPTIONS"} else "create"
-            if self.required_module and self.resource_path and not public_resource_allowed(
-                request.tenant, self.required_module, self.resource_path, capability
+            if self.required_module and self.resource_path and not public_request_allowed(
+                request.tenant, self.required_module, self.resource_path, request.method
             ):
                 raise NotFound("This resource is not available to the public site.")
         return super().initial(request, *args, **kwargs)
