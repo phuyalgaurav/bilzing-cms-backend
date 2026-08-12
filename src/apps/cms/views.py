@@ -17,6 +17,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from apps.tenants.modules import MODULE_CATALOG
 
 from .audit import delete_record_context, record_activity
+from .analytics import analytics_summary
 from .models import (
     CmsRecordActivity,
     CmsRecordAttachment,
@@ -30,6 +31,7 @@ from .models import (
     TenantMember,
 )
 from .resource_models import (
+    AnalyticsEvents,
     AttendanceRecords,
     DocumentVersions,
     StockMovements,
@@ -90,6 +92,25 @@ def enabled_module_contract(request, module_key):
     if module_key not in MODULE_CATALOG or not request.tenant.has_module(module_key):
         raise NotFound("This module is not enabled for the tenant.")
     return MODULE_APIS[module_key]
+
+
+class AnalyticsSummaryView(APIView):
+    """Tenant-scoped traffic and conversion metrics for the CMS dashboard."""
+
+    permission_classes = [IsTenantViewer]
+    throttle_classes = [TenantClientThrottle]
+
+    def get(self, request):
+        enabled_module_contract(request, "analytics")
+        try:
+            days = int(request.query_params.get("days", 30))
+        except (TypeError, ValueError):
+            raise ValidationError({"days": "Use 7, 30, 90, 180, or 365."})
+        if days not in {7, 30, 90, 180, 365}:
+            raise ValidationError({"days": "Use 7, 30, 90, 180, or 365."})
+        response = Response(analytics_summary(AnalyticsEvents.objects.all(), days))
+        patch_cache_control(response, private=True, no_store=True)
+        return response
 
 
 def checked_resource(
@@ -220,15 +241,11 @@ class TenantAdminConfigView(APIView):
                 "admin_theme": tenant.admin_theme,
                 "module_preset": tenant.module_preset,
                 "enabled_modules": tenant.enabled_modules,
+                "sidebar_navigation": tenant.sidebar_navigation,
+                "dashboard_widgets": tenant.dashboard_widgets,
             }
         )
-        patch_cache_control(
-            response,
-            public=True,
-            max_age=60,
-            s_maxage=300,
-            stale_while_revalidate=60,
-        )
+        patch_cache_control(response, private=True, no_store=True)
         patch_vary_headers(response, ("X-Tenant-Key",))
         return response
 

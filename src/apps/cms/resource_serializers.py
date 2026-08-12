@@ -4,6 +4,8 @@ from django.utils import timezone
 from django.db import transaction
 from decimal import Decimal
 import json
+import re
+from datetime import timedelta
 from uuid import uuid4
 from rest_framework import serializers
 
@@ -141,10 +143,45 @@ class SchemaSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
         read_only_fields = ("id", "created_at", "updated_at")
 
 class AnalyticsEventsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+    EVENT_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+    SENSITIVE_KEYS = {"email", "phone", "password", "name", "address"}
+
     class Meta:
         model = AnalyticsEvents
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
+
+    def _contains_sensitive_key(self, value):
+        if isinstance(value, dict):
+            return bool(
+                self.SENSITIVE_KEYS & {str(key).casefold() for key in value}
+            ) or any(self._contains_sensitive_key(item) for item in value.values())
+        if isinstance(value, list):
+            return any(self._contains_sensitive_key(item) for item in value)
+        return False
+
+    def validate(self, attrs):
+        for key in ("visitor_id", "session_id", "client_event_id"):
+            value = attrs.get(key, "")
+            if value and not self.IDENTIFIER_PATTERN.fullmatch(value):
+                raise serializers.ValidationError({key: "Use an opaque 8-128 character identifier."})
+        event_name = attrs.get("event_name", "")
+        if not self.EVENT_PATTERN.fullmatch(event_name):
+            raise serializers.ValidationError({"event_name": "Use lowercase snake_case."})
+        occurred_at = attrs.get("occurred_at") or timezone.now()
+        now = timezone.now()
+        if occurred_at > now + timedelta(minutes=5) or occurred_at < now - timedelta(days=90):
+            raise serializers.ValidationError({"occurred_at": "Events must be within the last 90 days."})
+        attrs["occurred_at"] = occurred_at
+        metadata = attrs.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            raise serializers.ValidationError({"metadata": "Metadata must be an object."})
+        if self._contains_sensitive_key(metadata):
+            raise serializers.ValidationError({"metadata": "Do not send personal contact fields in analytics metadata."})
+        if len(json.dumps(metadata, separators=(",", ":"), default=str)) > 8192:
+            raise serializers.ValidationError({"metadata": "Metadata must be 8 KB or smaller."})
+        return attrs
 
 class ReportsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:

@@ -962,6 +962,62 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.json()[0]["visibility"], "private")
         self.assertEqual(response.json()[0]["status"], "draft")
 
+    def test_analytics_ingestion_and_crm_summary_are_tenant_scoped(self):
+        common = {
+            "visitor_id": "visitor_test_123",
+            "session_id": "session_test_123",
+            "path": "/menu",
+            "page_title": "Menu",
+            "source": "google",
+            "utm_source": "google",
+            "utm_campaign": "summer-cakes",
+            "device_type": "mobile",
+        }
+        for event_name, metadata in (
+            ("page_view", {}),
+            ("engagement", {"seconds": 15}),
+            ("contact_submitted", {"resource": "inquiries", "record_id": 42}),
+        ):
+            response = self.client.post(
+                "/api/v1/analytics-events/",
+                {**common, "event_name": event_name, "metadata": metadata},
+                format="json",
+                HTTP_X_TENANT_KEY=self.tenant_key,
+            )
+            self.assertEqual(response.status_code, 201, response.json())
+
+        token = self.tenant_token(TenantRole.VIEWER)
+        summary = self.client.get(
+            "/api/v1/admin/analytics/summary/?days=30",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        self.assertEqual(summary.status_code, 200, summary.json())
+        self.assertEqual(summary.json()["totals"]["visitors"], 1)
+        self.assertEqual(summary.json()["totals"]["sessions"], 1)
+        self.assertEqual(summary.json()["totals"]["page_views"], 1)
+        self.assertEqual(summary.json()["totals"]["conversions"], 1)
+        self.assertEqual(summary.json()["totals"]["conversion_rate"], 100.0)
+        self.assertEqual(summary.json()["funnel"][0]["event_name"], "contact_submitted")
+        self.assertIn("no-store", summary["Cache-Control"])
+
+    def test_analytics_rejects_personal_contact_metadata(self):
+        response = self.client.post(
+            "/api/v1/analytics-events/",
+            {
+                "visitor_id": "visitor_test_123",
+                "session_id": "session_test_123",
+                "event_name": "contact_submitted",
+                "metadata": {"form": {"email": "person@example.com"}},
+            },
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("personal contact fields", str(response.json()))
+
     def test_public_cannot_submit_to_read_only_resource(self):
         self.enable_modules("service_catalog")
         response = self.client.post(
@@ -1085,6 +1141,15 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.json()["module_preset"], "general_business")
         self.assertIn("website_pages", response.json()["enabled_modules"])
         self.assertIn("blog", response.json()["enabled_modules"])
+        self.assertEqual(
+            response.json()["dashboard_widgets"], ["stats", "tools", "recent"]
+        )
+        self.assertEqual(
+            response.json()["sidebar_navigation"][-1],
+            {"label": "Settings", "items": ["settings"]},
+        )
+        self.assertIn("private", response["Cache-Control"])
+        self.assertIn("no-store", response["Cache-Control"])
 
     def test_django_admin_cms_is_bound_to_selected_tenant(self):
         admin_user = CustomUser.objects.create_superuser(

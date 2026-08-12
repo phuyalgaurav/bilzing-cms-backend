@@ -125,18 +125,35 @@ class Schema(ResourceTenantModel):
 
 
 class AnalyticsEvents(ResourceTenantModel):
-    session_id = models.CharField(max_length=128, blank=True)
+    client_event_id = models.CharField(max_length=128, blank=True, db_index=True)
+    session_id = models.CharField(max_length=128, blank=True, db_index=True)
     path = models.CharField(max_length=500, blank=True)
-    visitor_id = models.CharField(max_length=128, blank=True)
-    event_name = models.CharField(max_length=255)
-    occurred_at = models.DateTimeField(blank=True, null=True)
+    page_title = models.CharField(max_length=255, blank=True)
+    landing_page = models.CharField(max_length=500, blank=True)
+    referrer = models.CharField(max_length=1000, blank=True)
+    visitor_id = models.CharField(max_length=128, blank=True, db_index=True)
+    event_name = models.CharField(max_length=64, db_index=True)
+    occurred_at = models.DateTimeField(blank=True, null=True, db_index=True)
     source = models.CharField(max_length=255, blank=True, null=True)
+    utm_source = models.CharField(max_length=255, blank=True)
+    utm_medium = models.CharField(max_length=255, blank=True)
+    utm_campaign = models.CharField(max_length=255, blank=True)
+    utm_content = models.CharField(max_length=255, blank=True)
+    utm_term = models.CharField(max_length=255, blank=True)
+    device_type = models.CharField(max_length=32, blank=True)
+    duration_ms = models.PositiveIntegerField(null=True, blank=True)
+    value = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    currency = models.CharField(max_length=3, blank=True)
     metadata = models.JSONField(default=dict, blank=True)
 
     class Meta:
         db_table = "cms_analytics_events"
         verbose_name = "analytics events"
-        verbose_name_plural = "analytics eventss"
+        verbose_name_plural = "analytics events"
+        indexes = [
+            models.Index(fields=("occurred_at", "event_name"), name="cms_analytics_time_event"),
+            models.Index(fields=("session_id", "occurred_at"), name="cms_analytics_session_time"),
+        ]
 
 
 class Reports(ResourceTenantModel):

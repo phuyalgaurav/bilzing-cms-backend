@@ -19,6 +19,12 @@ from .models import DeploymentLog, TenantSite
 from .context import tenant_context
 from .databases import register_tenant_database, tenant_database_path
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
+from .presentation import (
+    DASHBOARD_WIDGET_CHOICES,
+    default_dashboard_widgets,
+    default_sidebar_navigation,
+    normalized_sidebar_navigation,
+)
 from .services.tenant_cleanup import delete_tenant_resources
 from .theme import default_admin_theme, normalized_admin_theme
 
@@ -64,7 +70,7 @@ class TenantSiteAdminForm(forms.ModelForm):
         label="Admin logo URL",
         help_text=(
             "A public HTTP(S) image URL shown in this tenant's admin sidebar. "
-            "It is included in the next deployment."
+            "Saved changes are loaded by the deployed admin at runtime."
         ),
     )
     enabled_modules = forms.MultipleChoiceField(
@@ -72,6 +78,24 @@ class TenantSiteAdminForm(forms.ModelForm):
         widget=forms.CheckboxSelectMultiple,
         required=False,
         help_text="Base modules are mandatory and will be restored automatically.",
+    )
+    sidebar_navigation = forms.CharField(
+        required=False,
+        label="Sidebar categories and item order",
+        widget=forms.Textarea(attrs={"rows": 10, "class": "vLargeTextField"}),
+        help_text=(
+            "Use one category per line in display order, for example "
+            "Sales: orders, payments. Use module keys shown above; Settings is "
+            "the built-in settings link. Missing enabled tools are restored "
+            "automatically so they cannot become unreachable."
+        ),
+    )
+    dashboard_widgets = forms.MultipleChoiceField(
+        choices=DASHBOARD_WIDGET_CHOICES,
+        widget=forms.CheckboxSelectMultiple,
+        required=False,
+        label="Dashboard sections",
+        help_text="Choose which shared dashboard sections tenant users see.",
     )
 
     class Meta:
@@ -94,12 +118,69 @@ class TenantSiteAdminForm(forms.ModelForm):
                 self.instance.admin_theme
             )
             self.initial["logo_url"] = self.initial["admin_theme"]["logo_url"]
+            self.initial["sidebar_navigation"] = self._format_sidebar_navigation(
+                self.instance.sidebar_navigation, self.instance.enabled_modules
+            )
+            self.initial["dashboard_widgets"] = self.instance.dashboard_widgets
         elif not self.is_bound:
             self.initial["enabled_modules"] = resolve_modules(
                 "general_business"
             ).enabled_modules
             self.initial["admin_theme"] = default_admin_theme()
             self.initial["logo_url"] = ""
+            self.initial["sidebar_navigation"] = self._format_sidebar_navigation(
+                default_sidebar_navigation(), self.initial["enabled_modules"]
+            )
+            self.initial["dashboard_widgets"] = default_dashboard_widgets()
+
+    @staticmethod
+    def _format_sidebar_navigation(value, enabled_modules=None):
+        return "\n".join(
+            f"{category['label']}: {', '.join(category['items'])}"
+            for category in normalized_sidebar_navigation(value, enabled_modules)
+        )
+
+    def clean_sidebar_navigation(self):
+        value = self.cleaned_data.get("sidebar_navigation", "").strip()
+        if not value:
+            return default_sidebar_navigation()
+        categories = []
+        seen_labels = set()
+        seen_items = set()
+        allowed_items = set(MODULE_CATALOG) | {"settings"}
+        for line_number, raw_line in enumerate(value.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if ":" not in line:
+                raise ValidationError(
+                    f"Line {line_number} must use Category: item, item."
+                )
+            label, raw_items = line.split(":", 1)
+            label = label.strip()
+            label_key = label.casefold()
+            if not label:
+                raise ValidationError(f"Line {line_number} needs a category name.")
+            if label_key in seen_labels:
+                raise ValidationError(f"Category {label!r} is listed more than once.")
+            items = [item.strip() for item in raw_items.split(",") if item.strip()]
+            if not items:
+                raise ValidationError(f"Category {label!r} needs at least one item.")
+            unknown = [item for item in items if item not in allowed_items]
+            if unknown:
+                raise ValidationError(
+                    f"Unknown sidebar item(s) on line {line_number}: "
+                    f"{', '.join(unknown)}."
+                )
+            duplicates = [item for item in items if item in seen_items]
+            if duplicates:
+                raise ValidationError(
+                    f"Sidebar item(s) listed more than once: {', '.join(duplicates)}."
+                )
+            categories.append({"label": label, "items": items})
+            seen_labels.add(label_key)
+            seen_items.update(items)
+        return categories
 
     def clean_enabled_modules(self):
         preset = self.cleaned_data.get("module_preset", "general_business")
@@ -144,6 +225,12 @@ class TenantSiteAdminForm(forms.ModelForm):
         if isinstance(theme, dict):
             theme["logo_url"] = cleaned_data.get("logo_url", "")
             cleaned_data["admin_theme"] = theme
+        navigation = cleaned_data.get("sidebar_navigation")
+        enabled_modules = cleaned_data.get("enabled_modules")
+        if isinstance(navigation, list) and enabled_modules is not None:
+            cleaned_data["sidebar_navigation"] = normalized_sidebar_navigation(
+                navigation, enabled_modules
+            )
         email = cleaned_data.get("admin_email", "").lower().strip()
         password = cleaned_data.get("admin_password", "")
         confirmation = cleaned_data.get("confirm_admin_password", "")
@@ -231,6 +318,8 @@ class TenantSiteAdmin(admin.ModelAdmin):
                     "confirm_admin_password",
                     "module_preset",
                     "enabled_modules",
+                    "sidebar_navigation",
+                    "dashboard_widgets",
                     "seed_dummy_data",
                     "is_active",
                 )
@@ -249,7 +338,8 @@ class TenantSiteAdmin(admin.ModelAdmin):
                 ),
                 "description": (
                     "Every tenant uses the same canonical admin-frontend repository. "
-                    "This configuration changes its branding and presentation."
+                    "Branding and presentation settings are fetched from the API at "
+                    "runtime, so saving them does not require a tenant redeployment."
                 ),
             },
         ),

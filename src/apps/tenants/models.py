@@ -4,6 +4,12 @@ from django.db import models
 from apps.base.models import TimeAuditModel
 
 from .modules import PRESETS, default_enabled_modules, resolve_modules
+from .presentation import (
+    default_dashboard_widgets,
+    default_sidebar_navigation,
+    normalized_dashboard_widgets,
+    normalized_sidebar_navigation,
+)
 from .theme import ADMIN_THEME_HELP_TEXT, default_admin_theme, normalized_admin_theme
 
 tenant_key_validator = RegexValidator(
@@ -47,6 +53,16 @@ class TenantSite(TimeAuditModel):
         default=default_admin_theme,
         help_text=ADMIN_THEME_HELP_TEXT,
     )
+    sidebar_navigation = models.JSONField(
+        blank=True,
+        default=default_sidebar_navigation,
+        help_text="Ordered CMS admin sidebar categories and module keys.",
+    )
+    dashboard_widgets = models.JSONField(
+        blank=True,
+        default=default_dashboard_widgets,
+        help_text="Dashboard sections visible to this tenant.",
+    )
     admin_frontend_url = models.URLField(blank=True)
     admin_deployment_provider = models.CharField(
         max_length=20,
@@ -65,6 +81,13 @@ class TenantSite(TimeAuditModel):
         selection = resolve_modules(self.module_preset, self.enabled_modules)
         self.enabled_modules = list(selection.enabled_modules)
         self.admin_theme = normalized_admin_theme(self.admin_theme)
+        self.sidebar_navigation = normalized_sidebar_navigation(
+            self.sidebar_navigation, self.enabled_modules
+        )
+        self.dashboard_widgets = normalized_dashboard_widgets(self.dashboard_widgets)
+        update_fields = kwargs.get("update_fields")
+        if update_fields and "enabled_modules" in update_fields:
+            kwargs["update_fields"] = {*update_fields, "sidebar_navigation"}
         super().save(*args, **kwargs)
 
     @property

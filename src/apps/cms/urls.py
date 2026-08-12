@@ -4,6 +4,7 @@ from rest_framework.routers import DefaultRouter
 from .module_api import CANONICAL_RESOURCE_PATHS, MODULE_APIS
 from .views import (
     AcceptTenantInvitationView,
+    AnalyticsSummaryView,
     AttendanceRecordsViewSet,
     AdminResourceActionView,
     AdminResourceBulkView,
@@ -157,6 +158,7 @@ urlpatterns = [
     path("tenant-capabilities/", TenantCapabilitiesView.as_view(), name="tenant-capabilities"),
     path("tenant-config/", TenantAdminConfigView.as_view(), name="tenant-config"),
     path("admin/modules/", AdminModuleDirectoryView.as_view(), name="admin-modules"),
+    path("admin/analytics/summary/", AnalyticsSummaryView.as_view(), name="admin-analytics-summary"),
     path("public/modules/", PublicModuleDirectoryView.as_view(), name="public-modules"),
     path(
         "auth/invitations/accept/",
