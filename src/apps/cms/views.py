@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.tenants.modules import MODULE_CATALOG
+from apps.tenants.capabilities import public_resource_allowed
 
 from .audit import delete_record_context, record_activity
 from .analytics import analytics_summary
@@ -108,7 +109,11 @@ class AnalyticsSummaryView(APIView):
             raise ValidationError({"days": "Use 7, 30, 90, 180, or 365."})
         if days not in {7, 30, 90, 180, 365}:
             raise ValidationError({"days": "Use 7, 30, 90, 180, or 365."})
-        response = Response(analytics_summary(AnalyticsEvents.objects.all(), days))
+        response = Response(
+            analytics_summary(
+                AnalyticsEvents.objects.all(), days, request.tenant.enabled_modules
+            )
+        )
         patch_cache_control(response, private=True, no_store=True)
         return response
 
@@ -125,6 +130,13 @@ def checked_resource(
     if resource_type not in contract.resources or resource_type in contract.dedicated:
         raise NotFound("This resource is not available at this endpoint.")
     if capability and resource_type not in getattr(contract, capability):
+        raise NotFound("This resource is not available to the public site.")
+    if capability in {"public_read", "public_create"} and not public_resource_allowed(
+        request.tenant,
+        module_key,
+        resource_type,
+        "read" if capability == "public_read" else "create",
+    ):
         raise NotFound("This resource is not available to the public site.")
     return module_key, resource_type, contract
 
@@ -279,13 +291,12 @@ class TenantCapabilitiesView(APIView):
                     "rate_limits": "/api/v1/rate-limits/",
                 },
                 "modules": [
-                    module_api_payload(module_key, public=True)
+                    module_api_payload(module_key, public=True, tenant=tenant)
                     for module_key in tenant.enabled_modules
                     if module_key in MODULE_APIS
-                    and (
-                        MODULE_APIS[module_key].public_read
-                        or MODULE_APIS[module_key].public_create
-                    )
+                    and module_api_payload(
+                        module_key, public=True, tenant=tenant
+                    )["resources"]
                 ],
             }
         )
@@ -655,13 +666,10 @@ class PublicModuleDirectoryView(APIView):
     def get(self, request):
         response = Response(
             [
-                module_api_payload(module_key, public=True)
+                module_api_payload(module_key, public=True, tenant=request.tenant)
                 for module_key in request.tenant.enabled_modules
                 if module_key in MODULE_APIS
-                and (
-                    MODULE_APIS[module_key].public_read
-                    or MODULE_APIS[module_key].public_create
-                )
+                and module_api_payload(module_key, public=True, tenant=request.tenant)["resources"]
             ]
         )
         patch_cache_control(
@@ -835,6 +843,12 @@ class TenantModelViewSet(viewsets.ModelViewSet):
             from rest_framework.exceptions import NotFound
 
             raise NotFound("This module is not enabled for the tenant.")
+        if not (request.user and request.user.is_authenticated):
+            capability = "read" if request.method in {"GET", "HEAD", "OPTIONS"} else "create"
+            if self.required_module and self.resource_path and not public_resource_allowed(
+                request.tenant, self.required_module, self.resource_path, capability
+            ):
+                raise NotFound("This resource is not available to the public site.")
         return super().initial(request, *args, **kwargs)
 
     def get_queryset(self):

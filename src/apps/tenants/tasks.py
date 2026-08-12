@@ -8,6 +8,7 @@ from config.celery import app
 from .context import tenant_context
 from .databases import register_tenant_database
 from .models import DeploymentLog, TenantSite
+from .capabilities import role_permissions_for
 from .services.admin_frontend import (
     delete_tenant_admin,
     deploy_tenant_admin,
@@ -114,7 +115,8 @@ def provision_tenant_task(self, tenant_site_id):
         with tenant_context(tenant.tenant_key):
             for name, permissions in BUILTIN_ROLE_POLICIES.items():
                 TenantRole.objects.using(alias).update_or_create(
-                    name=name, defaults={"permissions": permissions}
+                    name=name,
+                    defaults={"permissions": role_permissions_for(tenant, name)},
                 )
             TenantMember.objects.using(alias).update_or_create(
                 email=tenant.admin_email.lower(),

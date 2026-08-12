@@ -14,8 +14,15 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django_json_widget.widgets import JSONEditorWidget
 
+from apps.cms.module_api import MODULE_APIS, canonical_resource_path
+
 from .middleware import ADMIN_TENANT_SESSION_KEY
 from .models import DeploymentLog, TenantSite
+from .capabilities import (
+    ROLE_ACTION_CHOICES,
+    ROLE_CHOICES,
+    default_role_permissions,
+)
 from .context import tenant_context
 from .databases import register_tenant_database, tenant_database_path
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
@@ -38,6 +45,9 @@ THEME_COLOR_KEYS = (
     "surface_color",
     "text_color",
     "muted_text_color",
+    "border_color",
+    "brand_contrast_color",
+    "danger_color",
 )
 THEME_URL_KEYS = (
     "logo_url",
@@ -46,6 +56,16 @@ THEME_URL_KEYS = (
     "support_url",
 )
 User = get_user_model()
+
+
+def theme_color_field(label):
+    return forms.RegexField(
+        regex=COLOR_PATTERN,
+        required=False,
+        widget=forms.TextInput(attrs={"type": "color"}),
+        label=label,
+        error_messages={"invalid": "Enter a valid hex, rgb(), or rgba() color."},
+    )
 
 
 class TenantSiteAdminForm(forms.ModelForm):
@@ -73,6 +93,32 @@ class TenantSiteAdminForm(forms.ModelForm):
             "Saved changes are loaded by the deployed admin at runtime."
         ),
     )
+    brand_name = forms.CharField(required=False, label="Admin product name")
+    favicon_url = forms.URLField(required=False, label="Favicon URL")
+    login_background_url = forms.URLField(required=False, label="Login background URL")
+    support_url = forms.URLField(required=False, label="Help and support URL")
+    primary_color = theme_color_field("Primary color")
+    secondary_color = theme_color_field("Secondary color")
+    accent_color = theme_color_field("Accent color")
+    background_color = theme_color_field("Page background")
+    surface_color = theme_color_field("Card and sidebar surface")
+    text_color = theme_color_field("Primary text")
+    muted_text_color = theme_color_field("Muted text")
+    border_color = theme_color_field("Borders")
+    brand_contrast_color = theme_color_field("Text on primary color")
+    danger_color = theme_color_field("Destructive actions")
+    font_family = forms.CharField(required=False, label="Body font stack")
+    heading_font_family = forms.CharField(required=False, label="Heading font stack")
+    border_radius = forms.RegexField(regex=RADIUS_PATTERN, required=False, label="Corner radius", help_text="CSS length such as 8px or 0.75rem.", error_messages={"invalid": "Use px, rem, or em, such as 0.75rem."})
+    sidebar_position = forms.ChoiceField(required=False, choices=(("left", "Left"), ("right", "Right")), label="Sidebar position")
+    sidebar_style = forms.ChoiceField(required=False, choices=(("solid", "Solid"), ("soft", "Soft")), label="Sidebar style")
+    content_width = forms.ChoiceField(required=False, choices=(("standard", "Standard"), ("wide", "Wide"), ("full", "Full width")), label="Content width")
+    density = forms.ChoiceField(required=False, choices=(("compact", "Compact"), ("comfortable", "Comfortable"), ("spacious", "Spacious")), label="Interface density")
+    show_workspace_name = forms.BooleanField(required=False, label="Show workspace name")
+    show_breadcrumbs = forms.BooleanField(required=False, label="Show breadcrumbs")
+    show_sidebar_search = forms.BooleanField(required=False, label="Show sidebar search")
+    default_sidebar_collapsed = forms.BooleanField(required=False, label="Collapse sidebar by default")
+    login_message = forms.CharField(required=False, widget=forms.Textarea(attrs={"rows": 2}), label="Login page message")
     enabled_modules = forms.MultipleChoiceField(
         choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
         widget=forms.CheckboxSelectMultiple,
@@ -97,6 +143,18 @@ class TenantSiteAdminForm(forms.ModelForm):
         label="Dashboard sections",
         help_text="Choose which shared dashboard sections tenant users see.",
     )
+    public_read_resources = forms.MultipleChoiceField(
+        required=False,
+        widget=forms.CheckboxSelectMultiple,
+        label="Public website content",
+        help_text="Choose exactly which platform-safe resources anonymous visitors may read.",
+    )
+    public_create_resources = forms.MultipleChoiceField(
+        required=False,
+        widget=forms.CheckboxSelectMultiple,
+        label="Public website submissions",
+        help_text="Choose exactly which validated resources the public website may submit to.",
+    )
 
     class Meta:
         model = TenantSite
@@ -104,6 +162,37 @@ class TenantSiteAdminForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        public_read_choices = []
+        public_create_choices = []
+        for module_key, contract in MODULE_APIS.items():
+            module_label = MODULE_CATALOG[module_key][0]
+            public_read_choices.extend(
+                (f"{module_key}/{resource}", f"{module_label} — {resource.replace('-', ' ').title()}")
+                for resource in contract.public_read
+            )
+            public_create_choices.extend(
+                (f"{module_key}/{resource}", f"{module_label} — {resource.replace('-', ' ').title()}")
+                for resource in contract.public_create
+            )
+        self.fields["public_read_resources"].choices = public_read_choices
+        self.fields["public_create_resources"].choices = public_create_choices
+        for role, role_label in ROLE_CHOICES:
+            if role == "super_admin":
+                continue
+            self.fields[f"role_{role}_modules"] = forms.MultipleChoiceField(
+                required=False,
+                choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
+                widget=forms.CheckboxSelectMultiple,
+                label=f"{role_label}: modules",
+                help_text=f"Modules the {role_label} role can access.",
+            )
+            self.fields[f"role_{role}_actions"] = forms.MultipleChoiceField(
+                required=False,
+                choices=ROLE_ACTION_CHOICES,
+                widget=forms.CheckboxSelectMultiple,
+                label=f"{role_label}: actions",
+                help_text=f"Actions the {role_label} role may run in its selected modules.",
+            )
         self.fields["module_preset"].widget.attrs.update(
             {
                 "data-base-modules": json.dumps(BASE_MODULES),
@@ -122,6 +211,8 @@ class TenantSiteAdminForm(forms.ModelForm):
                 self.instance.sidebar_navigation, self.instance.enabled_modules
             )
             self.initial["dashboard_widgets"] = self.instance.dashboard_widgets
+            self._set_public_capability_initial(self.instance.public_capabilities)
+            self._set_role_initial(self.instance.role_permissions)
         elif not self.is_bound:
             self.initial["enabled_modules"] = resolve_modules(
                 "general_business"
@@ -132,6 +223,51 @@ class TenantSiteAdminForm(forms.ModelForm):
                 default_sidebar_navigation(), self.initial["enabled_modules"]
             )
             self.initial["dashboard_widgets"] = default_dashboard_widgets()
+            self._set_public_capability_initial({})
+            self._set_role_initial({})
+        theme = normalized_admin_theme(
+            self.initial.get("admin_theme") or getattr(self.instance, "admin_theme", None)
+        )
+        for key in default_admin_theme():
+            if key in self.fields:
+                self.initial[key] = theme[key]
+
+    def _set_public_capability_initial(self, overrides):
+        read = []
+        create = []
+        for module_key, contract in MODULE_APIS.items():
+            module = overrides.get(module_key, {}) if isinstance(overrides, dict) else {}
+            selected_read = module.get("read", contract.public_read)
+            selected_create = module.get("create", contract.public_create)
+            read.extend(f"{module_key}/{resource}" for resource in selected_read)
+            create.extend(f"{module_key}/{resource}" for resource in selected_create)
+        self.initial["public_read_resources"] = read
+        self.initial["public_create_resources"] = create
+
+    def _set_role_initial(self, overrides):
+        policies = default_role_permissions()
+        if isinstance(overrides, dict):
+            policies.update(overrides)
+        for role, _label in ROLE_CHOICES:
+            if role == "super_admin":
+                continue
+            permissions = set(policies.get(role, []))
+            all_access = "*" in permissions
+            actions = {
+                action for action, _label in ROLE_ACTION_CHOICES
+                if all_access or f"*.{action}" in permissions or any(item.endswith(f".{action}") for item in permissions)
+            }
+            modules = []
+            for module_key, contract in MODULE_APIS.items():
+                paths = {canonical_resource_path(module_key, resource) for resource in contract.resources}
+                if all_access or any(
+                    permission.startswith(tuple(f"{path}." for path in paths))
+                    or permission.split(".", 1)[0] in {resource for resource in contract.resources}
+                    for permission in permissions if "." in permission
+                ):
+                    modules.append(module_key)
+            self.initial[f"role_{role}_modules"] = modules
+            self.initial[f"role_{role}_actions"] = sorted(actions)
 
     @staticmethod
     def _format_sidebar_navigation(value, enabled_modules=None):
@@ -207,6 +343,10 @@ class TenantSiteAdminForm(forms.ModelForm):
             errors.append("sidebar_position must be left or right.")
         if theme["sidebar_style"] not in {"solid", "soft"}:
             errors.append("sidebar_style must be solid or soft.")
+        if theme["content_width"] not in {"standard", "wide", "full"}:
+            errors.append("content_width must be standard, wide, or full.")
+        if theme["density"] not in {"compact", "comfortable", "spacious"}:
+            errors.append("density must be compact, comfortable, or spacious.")
         validate_url = URLValidator(schemes=("http", "https"))
         for key in THEME_URL_KEYS:
             value = theme[key]
@@ -223,7 +363,12 @@ class TenantSiteAdminForm(forms.ModelForm):
         cleaned_data = super().clean()
         theme = cleaned_data.get("admin_theme")
         if isinstance(theme, dict):
-            theme["logo_url"] = cleaned_data.get("logo_url", "")
+            structured_keys = tuple(default_admin_theme())
+            if any(key in self.data for key in structured_keys):
+                for key in structured_keys:
+                    if key in cleaned_data:
+                        theme[key] = cleaned_data[key]
+            theme["logo_url"] = cleaned_data.get("logo_url", theme["logo_url"])
             cleaned_data["admin_theme"] = theme
         navigation = cleaned_data.get("sidebar_navigation")
         enabled_modules = cleaned_data.get("enabled_modules")
@@ -231,6 +376,62 @@ class TenantSiteAdminForm(forms.ModelForm):
             cleaned_data["sidebar_navigation"] = normalized_sidebar_navigation(
                 navigation, enabled_modules
             )
+        enabled = set(enabled_modules or [])
+        capability_fields_present = (
+            "public_read_resources" in self.data
+            or "public_create_resources" in self.data
+        )
+        public_read = set(cleaned_data.get("public_read_resources") or [])
+        public_create = set(cleaned_data.get("public_create_resources") or [])
+        if not capability_fields_present:
+            public_read = {
+                f"{module_key}/{resource}"
+                for module_key, contract in MODULE_APIS.items()
+                for resource in contract.public_read
+            }
+            public_create = {
+                f"{module_key}/{resource}"
+                for module_key, contract in MODULE_APIS.items()
+                for resource in contract.public_create
+            }
+        cleaned_data["public_capabilities"] = {
+            module_key: {
+                "read": [
+                    resource for resource in contract.public_read
+                    if module_key in enabled and f"{module_key}/{resource}" in public_read
+                ],
+                "create": [
+                    resource for resource in contract.public_create
+                    if module_key in enabled and f"{module_key}/{resource}" in public_create
+                ],
+            }
+            for module_key, contract in MODULE_APIS.items()
+            if module_key in enabled and (contract.public_read or contract.public_create)
+        }
+        role_fields_present = any(
+            f"role_{role}_modules" in self.data or f"role_{role}_actions" in self.data
+            for role, _label in ROLE_CHOICES if role != "super_admin"
+        )
+        role_permissions = {"super_admin": ["*"]}
+        if role_fields_present:
+            for role, _label in ROLE_CHOICES:
+                if role == "super_admin":
+                    continue
+                modules = set(cleaned_data.get(f"role_{role}_modules") or []) & enabled
+                actions = set(cleaned_data.get(f"role_{role}_actions") or [])
+                permissions = set()
+                for module_key in modules:
+                    for resource in MODULE_APIS[module_key].resources:
+                        path = canonical_resource_path(module_key, resource)
+                        permissions.update(f"{path}.{action}" for action in actions)
+                role_permissions[role] = sorted(permissions)
+        else:
+            role_permissions = (
+                self.instance.role_permissions
+                if self.instance and self.instance.pk and self.instance.role_permissions
+                else default_role_permissions()
+            )
+        cleaned_data["role_permissions"] = role_permissions
         email = cleaned_data.get("admin_email", "").lower().strip()
         password = cleaned_data.get("admin_password", "")
         confirmation = cleaned_data.get("confirm_admin_password", "")
@@ -258,7 +459,31 @@ class TenantSiteAdminForm(forms.ModelForm):
         return cleaned_data
 
     class Media:
-        js = ("tenants/admin/tenant_modules.js",)
+        css = {"all": ("tenants/admin/tenant_control.css",)}
+        js = ("tenants/admin/tenant_modules.js", "tenants/admin/tenant_control.js")
+
+
+for _role, _role_label in ROLE_CHOICES:
+    if _role == "super_admin":
+        continue
+    _modules_field = forms.MultipleChoiceField(
+        required=False,
+        choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
+        widget=forms.CheckboxSelectMultiple,
+        label=f"{_role_label}: modules",
+        help_text=f"Modules the {_role_label} role can access.",
+    )
+    _actions_field = forms.MultipleChoiceField(
+        required=False,
+        choices=ROLE_ACTION_CHOICES,
+        widget=forms.CheckboxSelectMultiple,
+        label=f"{_role_label}: actions",
+        help_text=f"Actions the {_role_label} role may run in its selected modules.",
+    )
+    TenantSiteAdminForm.base_fields[f"role_{_role}_modules"] = _modules_field
+    TenantSiteAdminForm.base_fields[f"role_{_role}_actions"] = _actions_field
+    TenantSiteAdminForm.declared_fields[f"role_{_role}_modules"] = _modules_field
+    TenantSiteAdminForm.declared_fields[f"role_{_role}_actions"] = _actions_field
 
 
 @admin.register(TenantSite)
@@ -326,12 +551,73 @@ class TenantSiteAdmin(admin.ModelAdmin):
             },
         ),
         (
-            "Admin frontend",
+            "Public website access",
+            {
+                "fields": (
+                    "public_read_resources",
+                    "public_create_resources",
+                ),
+                "description": "Choose exactly which enabled resources the public website may read or submit. These controls can only narrow the platform-safe public contract.",
+            },
+        ),
+        (
+            "Brand identity",
             {
                 "fields": (
                     "provision_admin_frontend",
+                    "brand_name",
                     "logo_url",
-                    "admin_theme",
+                    "favicon_url",
+                    "login_background_url",
+                    "login_message",
+                    "support_url",
+                ),
+                "description": "Identity and login experience loaded at runtime without redeployment.",
+            },
+        ),
+        (
+            "Colors and typography",
+            {
+                "fields": (
+                    ("primary_color", "brand_contrast_color"),
+                    ("secondary_color", "accent_color"),
+                    ("background_color", "surface_color"),
+                    ("text_color", "muted_text_color"),
+                    ("border_color", "danger_color"),
+                    ("font_family", "heading_font_family"),
+                    "border_radius",
+                ),
+            },
+        ),
+        (
+            "Layout and behavior",
+            {
+                "fields": (
+                    ("sidebar_position", "sidebar_style"),
+                    ("content_width", "density"),
+                    "show_workspace_name",
+                    "show_breadcrumbs",
+                    "show_sidebar_search",
+                    "default_sidebar_collapsed",
+                ),
+            },
+        ),
+        (
+            "Staff role policies",
+            {
+                "fields": tuple(
+                    field
+                    for role, _label in ROLE_CHOICES
+                    if role != "super_admin"
+                    for field in (f"role_{role}_modules", f"role_{role}_actions")
+                ),
+                "description": "Choose both module scope and allowed actions for every built-in role. Super Admin always retains full control to prevent tenant lockout.",
+            },
+        ),
+        (
+            "Deployment",
+            {
+                "fields": (
                     "admin_frontend_url",
                     "admin_deployment_provider",
                     "admin_deployment_domain",
@@ -341,6 +627,14 @@ class TenantSiteAdmin(admin.ModelAdmin):
                     "Branding and presentation settings are fetched from the API at "
                     "runtime, so saving them does not require a tenant redeployment."
                 ),
+            },
+        ),
+        (
+            "Advanced configuration",
+            {
+                "classes": ("collapse",),
+                "fields": ("admin_theme", "public_capabilities", "role_permissions"),
+                "description": "Raw normalized configuration for extensions and audit. Structured controls above remain authoritative when this form is saved.",
             },
         ),
         ("Audit", {"fields": ("created_at", "updated_at")}),
@@ -379,6 +673,10 @@ class TenantSiteAdmin(admin.ModelAdmin):
                     TenantMember.objects.using(alias).filter(
                         email__iexact=previous_admin_email
                     ).delete()
+                for role, permissions in obj.role_permissions.items():
+                    TenantRole.objects.using(alias).update_or_create(
+                        name=role, defaults={"permissions": permissions}
+                    )
 
     @admin.action(description="Redeploy selected tenant admin frontends")
     def redeploy_admin_frontends(self, request, queryset):

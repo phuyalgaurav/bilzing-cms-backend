@@ -6,6 +6,7 @@ from rest_framework import filters, mixins, pagination, viewsets
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from django.utils.cache import patch_cache_control, patch_vary_headers
+from apps.tenants.capabilities import public_resource_allowed
 
 from .audit import delete_record_context, move_record_context, record_activity
 from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
@@ -177,9 +178,9 @@ class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
 
     def initial(self, request, *args, **kwargs):
         contract = MODULE_APIS[self.required_module]
-        available = self.resource_type in (
-            *contract.public_read,
-            *contract.public_create,
+        capability = "read" if request.method in {"GET", "HEAD", "OPTIONS"} else "create"
+        available = public_resource_allowed(
+            request.tenant, self.required_module, self.resource_type, capability
         )
         if not request.tenant.has_module(self.required_module) or not available:
             raise NotFound("This resource is not available to the public site.")
