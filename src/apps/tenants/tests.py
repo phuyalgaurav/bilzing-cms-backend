@@ -273,6 +273,65 @@ class ModuleConfigurationTests(TestCase):
         self.assertFalse(form.is_valid())
         self.assertIn("sidebar_position must be left or right", str(form.errors))
 
+    def test_tenant_form_builds_public_and_role_capability_policies(self):
+        form = TenantSiteAdminForm(
+            data={
+                "name": "Controlled Restaurant",
+                "tenant_key": "controlled-restaurant",
+                "domain": "controlled.example",
+                "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
+                "module_preset": "restaurant",
+                "enabled_modules": ["orders", "contact_management"],
+                "public_read_resources": ["contact_management/forms"],
+                "public_create_resources": ["contact_management/inquiries"],
+                "role_sales_modules": ["orders"],
+                "role_sales_actions": ["view", "create", "edit", "export"],
+                "admin_theme": json.dumps(default_admin_theme()),
+            }
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(
+            form.cleaned_data["public_capabilities"]["contact_management"],
+            {"read": ["forms"], "create": ["inquiries"]},
+        )
+        sales = form.cleaned_data["role_permissions"]["sales"]
+        self.assertIn("orders.view", sales)
+        self.assertIn("orders.export", sales)
+        self.assertNotIn("orders.delete", sales)
+        self.assertEqual(form.cleaned_data["role_permissions"]["super_admin"], ["*"])
+
+    def test_structured_theme_controls_are_authoritative(self):
+        form = TenantSiteAdminForm(
+            data={
+                "name": "Controlled Theme",
+                "tenant_key": "controlled-theme",
+                "domain": "controlled-theme.example",
+                "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
+                "module_preset": "general_business",
+                "enabled_modules": [],
+                "admin_theme": json.dumps(default_admin_theme()),
+                "brand_name": "Northstar Console",
+                "primary_color": "#112233",
+                "content_width": "full",
+                "density": "compact",
+                "show_sidebar_search": "on",
+            }
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+        theme = form.cleaned_data["admin_theme"]
+        self.assertEqual(theme["brand_name"], "Northstar Console")
+        self.assertEqual(theme["primary_color"], "#112233")
+        self.assertEqual(theme["content_width"], "full")
+        self.assertEqual(theme["density"], "compact")
+        self.assertTrue(theme["show_sidebar_search"])
+        self.assertFalse(theme["show_breadcrumbs"])
+
 
 @override_settings(
     VERCEL_TOKEN="token",

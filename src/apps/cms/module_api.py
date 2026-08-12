@@ -549,11 +549,18 @@ PUBLIC_READ_HIDDEN_FIELDS = {
 }
 
 
-def module_api_payload(module_key, *, public=False, request=None):
+def module_api_payload(module_key, *, public=False, request=None, tenant=None):
     contract = MODULE_APIS[module_key]
     resources = []
     for resource in contract.resources:
-        if public and resource not in (*contract.public_read, *contract.public_create):
+        public_read = resource in contract.public_read
+        public_create = resource in contract.public_create
+        if public and tenant is not None:
+            from apps.tenants.capabilities import public_resource_allowed
+
+            public_read = public_resource_allowed(tenant, module_key, resource, "read")
+            public_create = public_resource_allowed(tenant, module_key, resource, "create")
+        if public and not (public_read or public_create):
             continue
         dedicated = resource in contract.dedicated
         dedicated_endpoint = (
@@ -583,7 +590,7 @@ def module_api_payload(module_key, *, public=False, request=None):
                 (module_key, resource), set()
             )
             fields = tuple(field for field in fields if field.key not in hidden_fields)
-            if resource not in contract.public_read:
+            if not public_read:
                 fields = tuple(
                     field for field in fields if field.key in public_create_fields
                 )
@@ -601,8 +608,8 @@ def module_api_payload(module_key, *, public=False, request=None):
                     if dedicated
                     else f"/api/v1/{canonical_resource_path(module_key, resource)}/"
                 ),
-                "public_read": resource in contract.public_read,
-                "public_create": resource in contract.public_create,
+                "public_read": public_read,
+                "public_create": public_create,
                 "fields": [asdict(field) for field in fields],
                 "public_create_fields": sorted(public_create_fields),
                 "line_items": (
@@ -614,8 +621,8 @@ def module_api_payload(module_key, *, public=False, request=None):
                     for value, label in resource_workflow(module_key, resource)
                 ],
                 "actions": (
-                    (["list", "retrieve"] if resource in contract.public_read else [])
-                    + (["create"] if resource in contract.public_create else [])
+                    (["list", "retrieve"] if public_read else [])
+                    + (["create"] if public_create else [])
                     if public
                     else ["publish", "unpublish", "archive"]
                     + [

@@ -63,6 +63,16 @@ class TenantSite(TimeAuditModel):
         default=default_dashboard_widgets,
         help_text="Dashboard sections visible to this tenant.",
     )
+    public_capabilities = models.JSONField(
+        blank=True,
+        default=dict,
+        help_text="Tenant restrictions for safe public read and submission resources.",
+    )
+    role_permissions = models.JSONField(
+        blank=True,
+        default=dict,
+        help_text="Action policies applied to this tenant's built-in staff roles.",
+    )
     admin_frontend_url = models.URLField(blank=True)
     admin_deployment_provider = models.CharField(
         max_length=20,

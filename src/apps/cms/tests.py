@@ -1000,6 +1000,15 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(summary.json()["totals"]["conversions"], 1)
         self.assertEqual(summary.json()["totals"]["conversion_rate"], 100.0)
         self.assertEqual(summary.json()["funnel"][0]["event_name"], "contact_submitted")
+        modules = {item["key"]: item for item in summary.json()["modules"]}
+        self.assertEqual(modules["website_pages"]["total"], 2)
+        self.assertEqual(
+            set(modules), set(self.tenant.enabled_modules) - {"analytics"}
+        )
+        self.assertEqual(
+            summary.json()["module_totals"]["active_modules"], len(modules)
+        )
+        self.assertIn("module_activity", summary.json()["trend"][-1])
         self.assertIn("no-store", summary["Cache-Control"])
 
     def test_analytics_rejects_personal_contact_metadata(self):
@@ -1018,6 +1027,37 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("personal contact fields", str(response.json()))
 
+    def test_analytics_client_event_ids_prevent_double_counting(self):
+        payload = {
+            "client_event_id": "event_retry_safe_123",
+            "visitor_id": "visitor_test_123",
+            "session_id": "session_test_123",
+            "event_name": "page_view",
+            "path": "/",
+        }
+        first = self.client.post(
+            "/api/v1/analytics-events/",
+            payload,
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        duplicate = self.client.post(
+            "/api/v1/analytics-events/",
+            payload,
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+
+        self.assertEqual(first.status_code, 201, first.json())
+        self.assertEqual(duplicate.status_code, 400, duplicate.json())
+        with tenant_context(self.tenant_key):
+            self.assertEqual(
+                resource_model("analytics", "events").objects.filter(
+                    client_event_id="event_retry_safe_123"
+                ).count(),
+                1,
+            )
+
     def test_public_cannot_submit_to_read_only_resource(self):
         self.enable_modules("service_catalog")
         response = self.client.post(
@@ -1028,6 +1068,30 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 405)
         self.assertNotIn("POST", response["Allow"])
+
+    def test_tenant_can_restrict_platform_safe_public_resources(self):
+        self.enable_modules("contact_management")
+        self.tenant.public_capabilities = {
+            "contact_management": {"read": [], "create": []}
+        }
+        self.tenant.save(using="default", update_fields=["public_capabilities"])
+
+        directory = self.client.get(
+            "/api/v1/public/modules/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        submission = self.client.post(
+            "/api/v1/inquiries/",
+            {"name": "Blocked", "message": "No public intake"},
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+
+        contact = next(
+            (module for module in directory.json() if module["key"] == "contact_management"),
+            None,
+        )
+        self.assertIsNone(contact)
+        self.assertEqual(submission.status_code, 404)
 
     def test_public_routes_only_advertise_contract_methods(self):
         self.enable_modules("menu_management", "contact_management")

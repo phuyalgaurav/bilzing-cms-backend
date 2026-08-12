@@ -154,6 +154,13 @@ class AnalyticsEvents(ResourceTenantModel):
             models.Index(fields=("occurred_at", "event_name"), name="cms_analytics_time_event"),
             models.Index(fields=("session_id", "occurred_at"), name="cms_analytics_session_time"),
         ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=("client_event_id",),
+                condition=~models.Q(client_event_id=""),
+                name="cms_analytics_client_event_unique",
+            )
+        ]
 
 
 class Reports(ResourceTenantModel):
