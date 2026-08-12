@@ -239,6 +239,54 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(lead.status_code, 201, lead.json())
 
+    def test_role_policies_are_managed_by_tenant_super_admin(self):
+        self.enable_modules("orders")
+        token = self.tenant_token(TenantRole.SUPER_ADMIN)
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+
+        response = self.client.get("/api/v1/admin/role-policies/", **headers)
+
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertNotIn(
+            TenantRole.SUPER_ADMIN,
+            [role["key"] for role in response.json()["roles"]],
+        )
+        self.assertEqual(response.json()["protected_role"]["key"], "super_admin")
+
+        roles = response.json()["roles"]
+        sales = next(role for role in roles if role["key"] == TenantRole.SALES)
+        sales["modules"] = ["orders"]
+        sales["actions"] = ["view", "create"]
+        updated = self.client.put(
+            "/api/v1/admin/role-policies/",
+            {"roles": roles},
+            format="json",
+            **headers,
+        )
+
+        self.assertEqual(updated.status_code, 200, updated.json())
+        with tenant_context(self.tenant_key):
+            permissions = TenantRole.objects.get(name=TenantRole.SALES).permissions
+        self.assertIn("orders.view", permissions)
+        self.assertIn("orders.create", permissions)
+        self.assertNotIn("orders.delete", permissions)
+        self.tenant.refresh_from_db(using="default")
+        self.assertEqual(self.tenant.role_permissions["sales"], permissions)
+        self.assertEqual(self.tenant.role_permissions["super_admin"], ["*"])
+
+    def test_role_policies_reject_non_super_admins(self):
+        token = self.tenant_token(TenantRole.MANAGER)
+        response = self.client.get(
+            "/api/v1/admin/role-policies/",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        self.assertEqual(response.status_code, 403)
+
     def test_public_directory_omits_private_only_modules(self):
         response = self.client.get(
             "/api/v1/public/modules/", HTTP_X_TENANT_KEY=self.tenant_key

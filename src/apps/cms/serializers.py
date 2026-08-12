@@ -20,6 +20,8 @@ from apps.tenants.services.account_email import (
     send_member_invitation,
     send_member_password_reset,
 )
+from apps.tenants.capabilities import ROLE_ACTION_CHOICES, ROLE_CHOICES
+from apps.tenants.modules import MODULE_CATALOG
 
 from .models import (
     CmsRecordActivity,
@@ -36,6 +38,49 @@ from .models import (
 )
 
 User = get_user_model()
+
+
+class TenantRolePolicyItemSerializer(serializers.Serializer):
+    key = serializers.ChoiceField(
+        choices=[role for role, _label in ROLE_CHOICES if role != "super_admin"]
+    )
+    modules = serializers.ListField(child=serializers.CharField(), allow_empty=True)
+    actions = serializers.ListField(
+        child=serializers.ChoiceField(choices=ROLE_ACTION_CHOICES), allow_empty=True
+    )
+
+    def validate_modules(self, modules):
+        enabled = set(self.context["request"].tenant.enabled_modules)
+        requested = set(modules)
+        unknown = sorted(requested - set(MODULE_CATALOG))
+        disabled = sorted((requested & set(MODULE_CATALOG)) - enabled)
+        if unknown:
+            raise serializers.ValidationError(
+                f"Unknown module keys: {', '.join(unknown)}."
+            )
+        if disabled:
+            raise serializers.ValidationError(
+                f"These modules are not enabled: {', '.join(disabled)}."
+            )
+        if len(modules) != len(set(modules)):
+            raise serializers.ValidationError("A module can only be selected once.")
+        return modules
+
+
+class TenantRolePolicySerializer(serializers.Serializer):
+    roles = TenantRolePolicyItemSerializer(many=True)
+
+    def validate_roles(self, roles):
+        expected = {role for role, _label in ROLE_CHOICES if role != "super_admin"}
+        supplied = [item["key"] for item in roles]
+        if len(supplied) != len(set(supplied)):
+            raise serializers.ValidationError("Each role can only appear once.")
+        missing = sorted(expected - set(supplied))
+        if missing:
+            raise serializers.ValidationError(
+                f"Include every editable role. Missing: {', '.join(missing)}."
+            )
+        return roles
 
 
 def revoke_refresh_tokens(user):

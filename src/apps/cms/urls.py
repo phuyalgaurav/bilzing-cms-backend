@@ -21,6 +21,7 @@ from .views import (
     TenantAdminConfigView,
     TenantCapabilitiesView,
     TenantMemberViewSet,
+    TenantRolePolicyView,
     TenantPasswordResetConfirmView,
     TenantPasswordResetRequestView,
     TenantTokenObtainPairView,
@@ -158,6 +159,7 @@ urlpatterns = [
     path("tenant-capabilities/", TenantCapabilitiesView.as_view(), name="tenant-capabilities"),
     path("tenant-config/", TenantAdminConfigView.as_view(), name="tenant-config"),
     path("admin/modules/", AdminModuleDirectoryView.as_view(), name="admin-modules"),
+    path("admin/role-policies/", TenantRolePolicyView.as_view(), name="admin-role-policies"),
     path("admin/analytics/summary/", AnalyticsSummaryView.as_view(), name="admin-analytics-summary"),
     path("public/modules/", PublicModuleDirectoryView.as_view(), name="public-modules"),
     path(
