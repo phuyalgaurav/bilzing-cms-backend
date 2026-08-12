@@ -45,5 +45,17 @@
 .tenant-sidebar-add-tool { padding: .6rem; }
 .tenant-sidebar-add-tool select { width: 100%; min-height: 2.2rem; }
 .tenant-sidebar-empty { grid-column: 1 / -1; margin: 0; padding: 2rem; color: var(--body-quiet-color); text-align: center; }
+.tenant-dashboard-builder { width: min(72rem, 100%); overflow: hidden; border: 1px solid var(--hairline-color); border-radius: 7px; background: var(--body-bg); }
+.tenant-dashboard-builder-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .85rem 1rem; border-bottom: 1px solid var(--hairline-color); background: var(--darkened-bg); }
+.tenant-dashboard-builder-head span:first-child { display: grid; gap: .15rem; }
+.tenant-dashboard-builder-head small { color: var(--body-quiet-color); }
+.tenant-dashboard-actions { display: inline-flex; flex: 0 0 auto; gap: .4rem; }
+.tenant-dashboard-actions button { padding: .45rem .7rem; border: 1px solid var(--hairline-color); border-radius: 4px; background: var(--body-bg); color: var(--body-fg); cursor: pointer; }
+.tenant-dashboard-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .65rem; padding: .85rem; }
+.tenant-dashboard-card { display: flex; align-items: flex-start; gap: .65rem; min-height: 4.25rem; padding: .8rem; border: 1px solid var(--hairline-color); border-radius: 6px; background: var(--body-bg); cursor: pointer; }
+.tenant-dashboard-card:hover { background: var(--darkened-bg); }
+.tenant-dashboard-card input { margin-top: .18rem; }
+.tenant-dashboard-card span { display: grid; gap: .15rem; }
+.tenant-dashboard-card small { color: var(--body-quiet-color); }
 input[type="color"] { width: 4rem; min-height: 2.5rem; padding: .2rem; }
-@media (max-width: 767px) { .tenant-module-option { width: 100%; } .tenant-theme-preview { align-items: flex-start; flex-wrap: wrap; } .tenant-theme-preview button { margin-left: 0; } .tenant-sidebar-builder-head { align-items: flex-start; flex-direction: column; } .tenant-sidebar-categories { grid-template-columns: 1fr; } }
+@media (max-width: 767px) { .tenant-module-option { width: 100%; } .tenant-theme-preview { align-items: flex-start; flex-wrap: wrap; } .tenant-theme-preview button { margin-left: 0; } .tenant-sidebar-builder-head, .tenant-dashboard-builder-head { align-items: flex-start; flex-direction: column; } .tenant-sidebar-categories, .tenant-dashboard-cards { grid-template-columns: 1fr; } }
