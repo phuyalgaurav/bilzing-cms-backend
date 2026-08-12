@@ -15,7 +15,15 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.tenants.modules import MODULE_CATALOG
-from apps.tenants.capabilities import public_request_allowed, public_resource_allowed
+from apps.tenants.capabilities import (
+    ROLE_ACTION_CHOICES,
+    ROLE_CHOICES,
+    public_request_allowed,
+    public_resource_allowed,
+    role_permissions_for,
+    role_permissions_from_selections,
+    role_policy_selection,
+)
 
 from .audit import delete_record_context, record_activity
 from .analytics import analytics_summary
@@ -30,6 +38,7 @@ from .models import (
     Page,
     Post,
     TenantMember,
+    TenantRole,
 )
 from .resource_models import (
     AnalyticsEvents,
@@ -72,6 +81,7 @@ from .serializers import (
     PageSerializer,
     PostSerializer,
     TenantMemberSerializer,
+    TenantRolePolicySerializer,
     TenantPasswordResetConfirmSerializer,
     TenantPasswordResetRequestSerializer,
     TenantTokenObtainPairSerializer,
@@ -323,6 +333,77 @@ class AdminModuleDirectoryView(APIView):
                 if module_key in MODULE_APIS
             ]
         )
+
+
+class TenantRolePolicyView(APIView):
+    """Let a tenant Super Admin manage staff permissions inside the CMS."""
+
+    permission_classes = [IsTenantAdmin]
+    throttle_classes = [TenantClientThrottle, AdminMutationThrottle]
+
+    def _payload(self, request):
+        labels = dict(ROLE_CHOICES)
+        enabled_modules = [
+            key for key in request.tenant.enabled_modules if key in MODULE_APIS
+        ]
+        stored = {
+            item.name: item.permissions
+            for item in TenantRole.objects.filter(
+                name__in=[role for role, _label in ROLE_CHOICES]
+            )
+        }
+        roles = []
+        for role, label in ROLE_CHOICES:
+            if role == TenantRole.SUPER_ADMIN:
+                continue
+            selection = role_policy_selection(
+                stored.get(role, role_permissions_for(request.tenant, role)),
+                enabled_modules,
+            )
+            roles.append({"key": role, "label": label, **selection})
+        return {
+            "roles": roles,
+            "available_modules": [
+                {"key": key, "label": MODULE_CATALOG[key][0]}
+                for key in enabled_modules
+            ],
+            "available_actions": [
+                {"key": key, "label": label}
+                for key, label in ROLE_ACTION_CHOICES
+            ],
+            "protected_role": {
+                "key": TenantRole.SUPER_ADMIN,
+                "label": labels[TenantRole.SUPER_ADMIN],
+                "detail": "Always has full access and cannot be restricted.",
+            },
+        }
+
+    def get(self, request):
+        enabled_module_contract(request, "user_management")
+        return Response(self._payload(request))
+
+    def put(self, request):
+        enabled_module_contract(request, "user_management")
+        serializer = TenantRolePolicySerializer(
+            data=request.data, context={"request": request}
+        )
+        serializer.is_valid(raise_exception=True)
+        selections = {
+            item["key"]: {
+                "modules": item["modules"],
+                "actions": item["actions"],
+            }
+            for item in serializer.validated_data["roles"]
+        }
+        policies = role_permissions_from_selections(selections)
+        with transaction.atomic(using=request.tenant_id):
+            for role, permissions in policies.items():
+                TenantRole.objects.update_or_create(
+                    name=role, defaults={"permissions": permissions}
+                )
+        request.tenant.role_permissions = policies
+        request.tenant.save(using="default", update_fields=["role_permissions", "updated_at"])
+        return Response(self._payload(request))
 
 
 class AdminResourceActionView(APIView):

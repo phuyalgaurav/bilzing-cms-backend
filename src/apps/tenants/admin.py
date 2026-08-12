@@ -14,15 +14,10 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django_json_widget.widgets import JSONEditorWidget
 
-from apps.cms.module_api import MODULE_APIS, canonical_resource_path
+from apps.cms.module_api import MODULE_APIS
 
 from .middleware import ADMIN_TENANT_SESSION_KEY
 from .models import DeploymentLog, TenantSite
-from .capabilities import (
-    ROLE_ACTION_CHOICES,
-    ROLE_CHOICES,
-    default_role_permissions,
-)
 from .context import tenant_context
 from .databases import register_tenant_database, tenant_database_path
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
@@ -128,12 +123,21 @@ class TenantSiteAdminForm(forms.ModelForm):
     sidebar_navigation = forms.CharField(
         required=False,
         label="Sidebar categories and item order",
-        widget=forms.Textarea(attrs={"rows": 10, "class": "vLargeTextField"}),
+        widget=forms.Textarea(
+            attrs={
+                "rows": 10,
+                "class": "vLargeTextField tenant-sidebar-source",
+                "data-module-labels": json.dumps(
+                    {key: value[0] for key, value in MODULE_CATALOG.items()}
+                    | {"settings": "Settings"}
+                ),
+                "data-default-navigation": json.dumps(default_sidebar_navigation()),
+            }
+        ),
         help_text=(
-            "Use one category per line in display order, for example "
-            "Sales: orders, payments. Use module keys shown above; Settings is "
-            "the built-in settings link. Missing enabled tools are restored "
-            "automatically so they cannot become unreachable."
+            "Arrange the tenant sidebar visually. Newly enabled tools are placed "
+            "in their standard category automatically, and Settings always "
+            "remains reachable."
         ),
     )
     dashboard_widgets = forms.MultipleChoiceField(
@@ -159,6 +163,7 @@ class TenantSiteAdminForm(forms.ModelForm):
     class Meta:
         model = TenantSite
         fields = "__all__"
+        exclude = ("role_permissions",)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -176,23 +181,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             )
         self.fields["public_read_resources"].choices = public_read_choices
         self.fields["public_create_resources"].choices = public_create_choices
-        for role, role_label in ROLE_CHOICES:
-            if role == "super_admin":
-                continue
-            self.fields[f"role_{role}_modules"] = forms.MultipleChoiceField(
-                required=False,
-                choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
-                widget=forms.CheckboxSelectMultiple,
-                label=f"{role_label}: modules",
-                help_text=f"Modules the {role_label} role can access.",
-            )
-            self.fields[f"role_{role}_actions"] = forms.MultipleChoiceField(
-                required=False,
-                choices=ROLE_ACTION_CHOICES,
-                widget=forms.CheckboxSelectMultiple,
-                label=f"{role_label}: actions",
-                help_text=f"Actions the {role_label} role may run in its selected modules.",
-            )
         self.fields["module_preset"].widget.attrs.update(
             {
                 "data-base-modules": json.dumps(BASE_MODULES),
@@ -212,7 +200,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             )
             self.initial["dashboard_widgets"] = self.instance.dashboard_widgets
             self._set_public_capability_initial(self.instance.public_capabilities)
-            self._set_role_initial(self.instance.role_permissions)
         elif not self.is_bound:
             self.initial["enabled_modules"] = resolve_modules(
                 "general_business"
@@ -224,7 +211,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             )
             self.initial["dashboard_widgets"] = default_dashboard_widgets()
             self._set_public_capability_initial({})
-            self._set_role_initial({})
         theme = normalized_admin_theme(
             self.initial.get("admin_theme") or getattr(self.instance, "admin_theme", None)
         )
@@ -243,31 +229,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             create.extend(f"{module_key}/{resource}" for resource in selected_create)
         self.initial["public_read_resources"] = read
         self.initial["public_create_resources"] = create
-
-    def _set_role_initial(self, overrides):
-        policies = default_role_permissions()
-        if isinstance(overrides, dict):
-            policies.update(overrides)
-        for role, _label in ROLE_CHOICES:
-            if role == "super_admin":
-                continue
-            permissions = set(policies.get(role, []))
-            all_access = "*" in permissions
-            actions = {
-                action for action, _label in ROLE_ACTION_CHOICES
-                if all_access or f"*.{action}" in permissions or any(item.endswith(f".{action}") for item in permissions)
-            }
-            modules = []
-            for module_key, contract in MODULE_APIS.items():
-                paths = {canonical_resource_path(module_key, resource) for resource in contract.resources}
-                if all_access or any(
-                    permission.startswith(tuple(f"{path}." for path in paths))
-                    or permission.split(".", 1)[0] in {resource for resource in contract.resources}
-                    for permission in permissions if "." in permission
-                ):
-                    modules.append(module_key)
-            self.initial[f"role_{role}_modules"] = modules
-            self.initial[f"role_{role}_actions"] = sorted(actions)
 
     @staticmethod
     def _format_sidebar_navigation(value, enabled_modules=None):
@@ -408,30 +369,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             for module_key, contract in MODULE_APIS.items()
             if module_key in enabled and (contract.public_read or contract.public_create)
         }
-        role_fields_present = any(
-            f"role_{role}_modules" in self.data or f"role_{role}_actions" in self.data
-            for role, _label in ROLE_CHOICES if role != "super_admin"
-        )
-        role_permissions = {"super_admin": ["*"]}
-        if role_fields_present:
-            for role, _label in ROLE_CHOICES:
-                if role == "super_admin":
-                    continue
-                modules = set(cleaned_data.get(f"role_{role}_modules") or []) & enabled
-                actions = set(cleaned_data.get(f"role_{role}_actions") or [])
-                permissions = set()
-                for module_key in modules:
-                    for resource in MODULE_APIS[module_key].resources:
-                        path = canonical_resource_path(module_key, resource)
-                        permissions.update(f"{path}.{action}" for action in actions)
-                role_permissions[role] = sorted(permissions)
-        else:
-            role_permissions = (
-                self.instance.role_permissions
-                if self.instance and self.instance.pk and self.instance.role_permissions
-                else default_role_permissions()
-            )
-        cleaned_data["role_permissions"] = role_permissions
         email = cleaned_data.get("admin_email", "").lower().strip()
         password = cleaned_data.get("admin_password", "")
         confirmation = cleaned_data.get("confirm_admin_password", "")
@@ -461,29 +398,6 @@ class TenantSiteAdminForm(forms.ModelForm):
     class Media:
         css = {"all": ("tenants/admin/tenant_control.css",)}
         js = ("tenants/admin/tenant_modules.js", "tenants/admin/tenant_control.js")
-
-
-for _role, _role_label in ROLE_CHOICES:
-    if _role == "super_admin":
-        continue
-    _modules_field = forms.MultipleChoiceField(
-        required=False,
-        choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
-        widget=forms.CheckboxSelectMultiple,
-        label=f"{_role_label}: modules",
-        help_text=f"Modules the {_role_label} role can access.",
-    )
-    _actions_field = forms.MultipleChoiceField(
-        required=False,
-        choices=ROLE_ACTION_CHOICES,
-        widget=forms.CheckboxSelectMultiple,
-        label=f"{_role_label}: actions",
-        help_text=f"Actions the {_role_label} role may run in its selected modules.",
-    )
-    TenantSiteAdminForm.base_fields[f"role_{_role}_modules"] = _modules_field
-    TenantSiteAdminForm.base_fields[f"role_{_role}_actions"] = _actions_field
-    TenantSiteAdminForm.declared_fields[f"role_{_role}_modules"] = _modules_field
-    TenantSiteAdminForm.declared_fields[f"role_{_role}_actions"] = _actions_field
 
 
 @admin.register(TenantSite)
@@ -603,18 +517,6 @@ class TenantSiteAdmin(admin.ModelAdmin):
             },
         ),
         (
-            "Staff role policies",
-            {
-                "fields": tuple(
-                    field
-                    for role, _label in ROLE_CHOICES
-                    if role != "super_admin"
-                    for field in (f"role_{role}_modules", f"role_{role}_actions")
-                ),
-                "description": "Choose both module scope and allowed actions for every built-in role. Super Admin always retains full control to prevent tenant lockout.",
-            },
-        ),
-        (
             "Deployment",
             {
                 "fields": (
@@ -633,7 +535,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
             "Advanced configuration",
             {
                 "classes": ("collapse",),
-                "fields": ("admin_theme", "public_capabilities", "role_permissions"),
+                "fields": ("admin_theme", "public_capabilities"),
                 "description": "Raw normalized configuration for extensions and audit. Structured controls above remain authoritative when this form is saved.",
             },
         ),

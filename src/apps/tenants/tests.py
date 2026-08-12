@@ -11,7 +11,7 @@ from django.urls import reverse
 
 from apps.users.models import CustomUser
 
-from .admin import TenantSiteAdminForm
+from .admin import TenantSiteAdmin, TenantSiteAdminForm
 from .context import get_current_tenant_key
 from .models import TenantSite
 from .modules import BASE_MODULES, configuration_payload, resolve_modules
@@ -160,6 +160,16 @@ class ModuleConfigurationTests(TestCase):
         )
         self.assertIn("orders", presets["restaurant"])
         self.assertIn("tenants/admin/tenant_modules.js", str(form.media))
+        sidebar_widget = form.fields["sidebar_navigation"].widget
+        self.assertIn("tenant-sidebar-source", sidebar_widget.attrs["class"])
+        self.assertEqual(
+            json.loads(sidebar_widget.attrs["data-module-labels"])["orders"],
+            "Orders",
+        )
+        self.assertEqual(
+            json.loads(sidebar_widget.attrs["data-default-navigation"])[-1],
+            {"label": "Settings", "items": ["settings"]},
+        )
         self.assertEqual(form.cleaned_data["admin_theme"], DEFAULT_ADMIN_THEME)
         self.assertEqual(
             form.cleaned_data["sidebar_navigation"],
@@ -273,7 +283,7 @@ class ModuleConfigurationTests(TestCase):
         self.assertFalse(form.is_valid())
         self.assertIn("sidebar_position must be left or right", str(form.errors))
 
-    def test_tenant_form_builds_public_and_role_capability_policies(self):
+    def test_tenant_form_builds_public_capabilities_without_role_controls(self):
         form = TenantSiteAdminForm(
             data={
                 "name": "Controlled Restaurant",
@@ -286,8 +296,6 @@ class ModuleConfigurationTests(TestCase):
                 "enabled_modules": ["orders", "contact_management"],
                 "public_read_resources": ["contact_management/forms"],
                 "public_create_resources": ["contact_management/inquiries"],
-                "role_sales_modules": ["orders"],
-                "role_sales_actions": ["view", "create", "edit", "export"],
                 "admin_theme": json.dumps(default_admin_theme()),
             }
         )
@@ -297,11 +305,12 @@ class ModuleConfigurationTests(TestCase):
             form.cleaned_data["public_capabilities"]["contact_management"],
             {"read": ["forms"], "create": ["inquiries"]},
         )
-        sales = form.cleaned_data["role_permissions"]["sales"]
-        self.assertIn("orders.view", sales)
-        self.assertIn("orders.export", sales)
-        self.assertNotIn("orders.delete", sales)
-        self.assertEqual(form.cleaned_data["role_permissions"]["super_admin"], ["*"])
+        self.assertNotIn("role_permissions", form.fields)
+        self.assertFalse(any(name.startswith("role_") for name in form.fields))
+        self.assertNotIn(
+            "Staff role policies",
+            [heading for heading, _options in TenantSiteAdmin.fieldsets],
+        )
 
     def test_structured_theme_controls_are_authoritative(self):
         form = TenantSiteAdminForm(

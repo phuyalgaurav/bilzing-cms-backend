@@ -23,6 +23,7 @@
     function updateCount() {
       const enabled = checkboxes.filter((checkbox) => checkbox.checked).length;
       count.textContent = `${enabled} of ${checkboxes.length} enabled`;
+      document.dispatchEvent(new CustomEvent("tenant:modules-changed"));
     }
 
     for (const checkbox of checkboxes) {

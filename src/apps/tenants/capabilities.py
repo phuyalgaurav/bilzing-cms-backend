@@ -42,6 +42,55 @@ def role_permissions_for(tenant, role):
     return default_role_permissions()[role]
 
 
+def role_policy_selection(permissions, enabled_modules):
+    """Convert stored resource permissions into the CMS role editor shape."""
+    from apps.cms.module_api import MODULE_APIS, canonical_resource_path
+
+    permissions = set(permissions or [])
+    all_access = "*" in permissions
+    actions = [
+        action
+        for action, _label in ROLE_ACTION_CHOICES
+        if all_access
+        or f"*.{action}" in permissions
+        or any(item.endswith(f".{action}") for item in permissions)
+    ]
+    modules = []
+    for module_key in enabled_modules:
+        contract = MODULE_APIS.get(module_key)
+        if not contract:
+            continue
+        resource_names = set(contract.resources)
+        canonical_paths = {
+            canonical_resource_path(module_key, resource)
+            for resource in contract.resources
+        }
+        if all_access or any(
+            permission.split(".", 1)[0] in resource_names | canonical_paths
+            for permission in permissions
+            if "." in permission
+        ):
+            modules.append(module_key)
+    return {"modules": modules, "actions": actions}
+
+
+def role_permissions_from_selections(selections):
+    """Build the canonical resource-action map saved in both tenant stores."""
+    from apps.cms.module_api import MODULE_APIS, canonical_resource_path
+
+    policies = {"super_admin": ["*"]}
+    for role, values in selections.items():
+        permissions = set()
+        for module_key in values["modules"]:
+            for resource in MODULE_APIS[module_key].resources:
+                path = canonical_resource_path(module_key, resource)
+                permissions.update(
+                    f"{path}.{action}" for action in values["actions"]
+                )
+        policies[role] = sorted(permissions)
+    return policies
+
+
 def public_resource_allowed(tenant, module_key, resource, capability):
     """Apply tenant restrictions on top of the platform's safe public contract."""
     from apps.cms.module_api import MODULE_APIS
