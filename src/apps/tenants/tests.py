@@ -160,6 +160,7 @@ class ModuleConfigurationTests(TestCase):
         )
         self.assertIn("orders", presets["restaurant"])
         self.assertIn("tenants/admin/tenant_modules.js", str(form.media))
+        self.assertIn("visual2", str(form.media))
         sidebar_widget = form.fields["sidebar_navigation"].widget
         self.assertIn("tenant-sidebar-source", sidebar_widget.attrs["class"])
         self.assertEqual(

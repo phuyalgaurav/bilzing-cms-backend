@@ -76,6 +76,7 @@
     }
 
     initializeSidebarBuilder();
+    initializeDashboardBuilder();
   }
 
   function initializeSidebarBuilder() {
@@ -280,6 +281,83 @@
       names[names.length - 1]?.select();
     });
     document.addEventListener("tenant:modules-changed", render);
+    render();
+  }
+
+  function initializeDashboardBuilder() {
+    const source = document.getElementById("id_dashboard_widgets");
+    if (!source || source.dataset.visualBuilderReady === "true") return;
+    source.dataset.visualBuilderReady = "true";
+    const inputs = [...source.querySelectorAll('input[type="checkbox"]')];
+    if (!inputs.length) return;
+
+    const builder = document.createElement("section");
+    builder.className = "tenant-dashboard-builder";
+    const heading = document.createElement("div");
+    heading.className = "tenant-dashboard-builder-head";
+    heading.innerHTML = '<span><strong>Dashboard preview</strong><small>Choose the shared sections shown to everyone in this workspace.</small></span>';
+    const controls = document.createElement("span");
+    controls.className = "tenant-dashboard-actions";
+    const selectAll = document.createElement("button");
+    selectAll.type = "button";
+    selectAll.textContent = "Show all";
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.textContent = "Hide all";
+    controls.append(selectAll, clear);
+    heading.append(controls);
+    const cards = document.createElement("div");
+    cards.className = "tenant-dashboard-cards";
+    builder.append(heading, cards);
+    source.hidden = true;
+    source.setAttribute("aria-hidden", "true");
+    source.before(builder);
+
+    function labelFor(input) {
+      return source.querySelector(`label[for="${input.id}"]`)?.textContent.trim()
+        || input.value.replaceAll("_", " ");
+    }
+
+    function sync() {
+      source.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    function render() {
+      cards.replaceChildren();
+      inputs.forEach((input) => {
+        const card = document.createElement("label");
+        card.className = "tenant-dashboard-card";
+        card.htmlFor = `visual-${input.id}`;
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.id = `visual-${input.id}`;
+        checkbox.checked = input.checked;
+        const copy = document.createElement("span");
+        const title = document.createElement("strong");
+        title.textContent = labelFor(input);
+        const detail = document.createElement("small");
+        detail.textContent = input.checked ? "Visible on the tenant dashboard" : "Hidden from the tenant dashboard";
+        copy.append(title, detail);
+        checkbox.addEventListener("change", () => {
+          input.checked = checkbox.checked;
+          sync();
+          render();
+        });
+        card.append(checkbox, copy);
+        cards.append(card);
+      });
+    }
+
+    selectAll.addEventListener("click", () => {
+      inputs.forEach((input) => { input.checked = true; });
+      sync();
+      render();
+    });
+    clear.addEventListener("click", () => {
+      inputs.forEach((input) => { input.checked = false; });
+      sync();
+      render();
+    });
     render();
   }
 

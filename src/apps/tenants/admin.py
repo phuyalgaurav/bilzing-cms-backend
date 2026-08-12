@@ -396,8 +396,13 @@ class TenantSiteAdminForm(forms.ModelForm):
         return cleaned_data
 
     class Media:
-        css = {"all": ("tenants/admin/tenant_control.css",)}
-        js = ("tenants/admin/tenant_modules.js", "tenants/admin/tenant_control.js")
+        # These form-specific assets are intentionally versioned. Production static files
+        # are cached aggressively, so a new visual control must not reuse an old URL.
+        css = {"all": ("/static/tenants/admin/tenant_control.css?v=20260812-visual2",)}
+        js = (
+            "/static/tenants/admin/tenant_modules.js?v=20260812-visual2",
+            "/static/tenants/admin/tenant_control.js?v=20260812-visual2",
+        )
 
 
 @admin.register(TenantSite)
