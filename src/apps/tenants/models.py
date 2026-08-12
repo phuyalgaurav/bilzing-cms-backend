@@ -1,5 +1,9 @@
+from pathlib import Path
+from uuid import uuid4
+
 from django.core.validators import RegexValidator
 from django.db import models
+from django.utils.text import get_valid_filename
 
 from apps.base.models import TimeAuditModel
 
@@ -11,11 +15,19 @@ from .presentation import (
     normalized_sidebar_navigation,
 )
 from .theme import ADMIN_THEME_HELP_TEXT, default_admin_theme, normalized_admin_theme
+from .storage import TenantBrandingStorage
 
 tenant_key_validator = RegexValidator(
     regex=r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
     message="Use 3-63 lowercase letters, numbers, or internal hyphens.",
 )
+
+
+def tenant_branding_upload_path(instance, filename):
+    """Keep control-plane branding assets in the tenant's R2 namespace."""
+    stem = get_valid_filename(Path(filename).stem)[:80] or "image"
+    suffix = Path(filename).suffix.lower()[:12]
+    return f"tenants/{instance.tenant_key}/branding/{uuid4().hex}-{stem}{suffix}"
 
 
 class TenantSite(TimeAuditModel):
@@ -52,6 +64,24 @@ class TenantSite(TimeAuditModel):
         blank=True,
         default=default_admin_theme,
         help_text=ADMIN_THEME_HELP_TEXT,
+    )
+    admin_logo = models.ImageField(
+        upload_to=tenant_branding_upload_path,
+        storage=TenantBrandingStorage(),
+        blank=True,
+        help_text="Upload the logo shown in the tenant CMS sidebar. Stored in R2.",
+    )
+    admin_favicon = models.ImageField(
+        upload_to=tenant_branding_upload_path,
+        storage=TenantBrandingStorage(),
+        blank=True,
+        help_text="Upload the favicon for the tenant CMS. Stored in R2.",
+    )
+    admin_login_background = models.ImageField(
+        upload_to=tenant_branding_upload_path,
+        storage=TenantBrandingStorage(),
+        blank=True,
+        help_text="Upload the tenant CMS login background. Stored in R2.",
     )
     sidebar_navigation = models.JSONField(
         blank=True,
