@@ -1,4 +1,5 @@
 import json
+from base64 import b64decode
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -7,15 +8,17 @@ from django.core import mail
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
 
 from apps.users.models import CustomUser
 
 from .admin import TenantSiteAdmin, TenantSiteAdminForm
 from .context import get_current_tenant_key
-from .models import TenantSite
+from .models import TenantSite, tenant_branding_upload_path
 from .modules import BASE_MODULES, configuration_payload, resolve_modules
 from .presentation import normalized_sidebar_navigation
+from .storage import TenantBrandingStorage
 from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
 
 
@@ -243,7 +246,14 @@ class ModuleConfigurationTests(TestCase):
         self.assertEqual(form.cleaned_data["admin_theme"]["primary_color"], "#d4ff00")
         self.assertIn("login_background_url", form.cleaned_data["admin_theme"])
 
-    def test_logo_url_is_saved_into_the_runtime_theme(self):
+    def test_branding_is_uploaded_instead_of_entering_image_urls(self):
+        image = SimpleUploadedFile(
+            "brand.png",
+            b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            ),
+            content_type="image/png",
+        )
         form = TenantSiteAdminForm(
             data={
                 "name": "Branded CMS",
@@ -254,15 +264,29 @@ class ModuleConfigurationTests(TestCase):
                 "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
                 "module_preset": "general_business",
                 "enabled_modules": [],
-                "logo_url": "https://cdn.example.com/brand-logo.svg",
                 "admin_theme": json.dumps(default_admin_theme()),
-            }
+            },
+            files={"admin_logo": image},
         )
 
         self.assertTrue(form.is_valid(), form.errors)
-        self.assertEqual(
-            form.cleaned_data["admin_theme"]["logo_url"],
-            "https://cdn.example.com/brand-logo.svg",
+        self.assertEqual(form.cleaned_data["admin_logo"].name, "brand.png")
+        self.assertIn("admin_favicon", form.fields)
+        self.assertIn("admin_login_background", form.fields)
+        self.assertNotIn("logo_url", form.fields)
+        self.assertNotIn("favicon_url", form.fields)
+        self.assertNotIn("login_background_url", form.fields)
+
+    def test_branding_uploads_use_the_tenant_s3_namespace(self):
+        tenant = TenantSite(tenant_key="branded-cms")
+
+        path = tenant_branding_upload_path(tenant, "My Brand Logo.png")
+
+        self.assertTrue(path.startswith("tenants/branded-cms/branding/"))
+        self.assertTrue(path.endswith("-My_Brand_Logo.png"))
+        self.assertIsInstance(
+            TenantSite._meta.get_field("admin_logo").storage,
+            TenantBrandingStorage,
         )
 
     def test_admin_theme_rejects_unknown_layout_choices(self):

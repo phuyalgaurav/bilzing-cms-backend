@@ -45,9 +45,6 @@ THEME_COLOR_KEYS = (
     "danger_color",
 )
 THEME_URL_KEYS = (
-    "logo_url",
-    "favicon_url",
-    "login_background_url",
     "support_url",
 )
 User = get_user_model()
@@ -80,17 +77,7 @@ class TenantSiteAdminForm(forms.ModelForm):
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
         label="Confirm admin password",
     )
-    logo_url = forms.URLField(
-        required=False,
-        label="Admin logo URL",
-        help_text=(
-            "A public HTTP(S) image URL shown in this tenant's admin sidebar. "
-            "Saved changes are loaded by the deployed admin at runtime."
-        ),
-    )
     brand_name = forms.CharField(required=False, label="Admin product name")
-    favicon_url = forms.URLField(required=False, label="Favicon URL")
-    login_background_url = forms.URLField(required=False, label="Login background URL")
     support_url = forms.URLField(required=False, label="Help and support URL")
     primary_color = theme_color_field("Primary color")
     secondary_color = theme_color_field("Secondary color")
@@ -194,7 +181,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             self.initial["admin_theme"] = normalized_admin_theme(
                 self.instance.admin_theme
             )
-            self.initial["logo_url"] = self.initial["admin_theme"]["logo_url"]
             self.initial["sidebar_navigation"] = self._format_sidebar_navigation(
                 self.instance.sidebar_navigation, self.instance.enabled_modules
             )
@@ -205,7 +191,6 @@ class TenantSiteAdminForm(forms.ModelForm):
                 "general_business"
             ).enabled_modules
             self.initial["admin_theme"] = default_admin_theme()
-            self.initial["logo_url"] = ""
             self.initial["sidebar_navigation"] = self._format_sidebar_navigation(
                 default_sidebar_navigation(), self.initial["enabled_modules"]
             )
@@ -289,6 +274,12 @@ class TenantSiteAdminForm(forms.ModelForm):
 
     def clean_admin_theme(self):
         theme = self.cleaned_data.get("admin_theme")
+        if theme is None:
+            theme = (
+                self.instance.admin_theme
+                if self.instance and self.instance.pk
+                else default_admin_theme()
+            )
         if not isinstance(theme, dict):
             raise ValidationError("Admin theme must be a JSON object.")
         theme = normalized_admin_theme(theme)
@@ -329,7 +320,6 @@ class TenantSiteAdminForm(forms.ModelForm):
                 for key in structured_keys:
                     if key in cleaned_data:
                         theme[key] = cleaned_data[key]
-            theme["logo_url"] = cleaned_data.get("logo_url", theme["logo_url"])
             cleaned_data["admin_theme"] = theme
         navigation = cleaned_data.get("sidebar_navigation")
         enabled_modules = cleaned_data.get("enabled_modules")
@@ -485,13 +475,13 @@ class TenantSiteAdmin(admin.ModelAdmin):
                 "fields": (
                     "provision_admin_frontend",
                     "brand_name",
-                    "logo_url",
-                    "favicon_url",
-                    "login_background_url",
+                    "admin_logo",
+                    "admin_favicon",
+                    "admin_login_background",
                     "login_message",
                     "support_url",
                 ),
-                "description": "Identity and login experience loaded at runtime without redeployment.",
+                "description": "Upload tenant branding once. Files are stored in the configured S3-compatible R2 bucket and loaded at runtime without redeployment.",
             },
         ),
         (
@@ -540,8 +530,8 @@ class TenantSiteAdmin(admin.ModelAdmin):
             "Advanced configuration",
             {
                 "classes": ("collapse",),
-                "fields": ("admin_theme", "public_capabilities"),
-                "description": "Raw normalized configuration for extensions and audit. Structured controls above remain authoritative when this form is saved.",
+                "fields": ("public_capabilities",),
+                "description": "Raw public capability configuration for extensions and audit. Structured controls above remain authoritative when this form is saved.",
             },
         ),
         ("Audit", {"fields": ("created_at", "updated_at")}),
@@ -549,13 +539,28 @@ class TenantSiteAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         previous_admin_email = ""
+        previous_assets = {}
         if change:
-            previous_admin_email = (
+            previous = (
                 TenantSite.objects.using("default")
-                .only("admin_email")
+                .only(
+                    "admin_email",
+                    "admin_logo",
+                    "admin_favicon",
+                    "admin_login_background",
+                )
                 .get(pk=obj.pk)
-                .admin_email.lower()
             )
+            previous_admin_email = previous.admin_email.lower()
+            previous_assets = {
+                field: getattr(previous, field).name
+                for field in (
+                    "admin_logo",
+                    "admin_favicon",
+                    "admin_login_background",
+                )
+                if getattr(previous, field)
+            }
         password = form.cleaned_data.get("admin_password")
         if password:
             User.objects.db_manager("default").create_user(
@@ -564,6 +569,27 @@ class TenantSiteAdmin(admin.ModelAdmin):
                 is_active=True,
             )
         super().save_model(request, obj, form, change)
+        theme = normalized_admin_theme(obj.admin_theme)
+        branding_fields = {
+            "admin_logo": "logo_url",
+            "admin_favicon": "favicon_url",
+            "admin_login_background": "login_background_url",
+        }
+        theme_changed = False
+        for field, theme_key in branding_fields.items():
+            asset = getattr(obj, field)
+            if asset:
+                theme[theme_key] = asset.url
+                theme_changed = True
+            elif field in form.changed_data:
+                theme[theme_key] = ""
+                theme_changed = True
+            old_name = previous_assets.get(field)
+            if old_name and old_name != getattr(asset, "name", ""):
+                getattr(obj, field).storage.delete(old_name)
+        if theme_changed:
+            obj.admin_theme = theme
+            obj.save(using="default", update_fields=["admin_theme", "updated_at"])
         if change and tenant_database_path(obj.tenant_key).exists():
             from apps.cms.models import TenantMember, TenantRole
 

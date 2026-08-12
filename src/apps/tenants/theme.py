@@ -45,12 +45,12 @@ def normalized_admin_theme(theme):
 
 
 ADMIN_THEME_HELP_TEXT = (
-    "Runtime admin branding. Change brand_name; logo_url and favicon_url; "
+    "Runtime admin branding. Change brand_name and upload branding assets; "
     "primary_color, secondary_color, accent_color, background_color, "
     "surface_color, text_color and muted_text_color; font_family and "
     "heading_font_family; border_radius (for example 0.75rem); "
     "sidebar_position (left/right); sidebar_style (solid/soft); content_width; "
-    "density; workspace name, breadcrumb, search and sidebar defaults; "
-    "login_background_url; and support_url. Leave an optional URL empty to "
-    "hide or use the built-in fallback. Unknown keys are preserved."
+    "density; workspace name, breadcrumb, search and sidebar defaults; and "
+    "support_url. Leave optional settings empty to use built-in fallbacks. "
+    "Unknown keys are preserved."
 )
