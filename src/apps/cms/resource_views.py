@@ -287,6 +287,15 @@ class AnalyticsEventsPublicViewSet(PublicResourceViewSet):
     queryset = AnalyticsEvents.objects.all()
     serializer_class = AnalyticsEventsSerializer
 
+    def perform_create(self, serializer):
+        event_name = serializer.validated_data["event_name"]
+        serializer.save(
+            title=event_name.replace("_", " ").title(),
+            slug=f"event-{uuid4().hex}",
+            status=self.queryset.model.STATUS_DRAFT,
+            visibility=self.queryset.model.VISIBILITY_PRIVATE,
+        )
+
 class ReportsViewSet(AdminResourceViewSet):
     required_module = 'analytics'
     resource_type = 'reports'

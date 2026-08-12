@@ -15,6 +15,7 @@ from .admin import TenantSiteAdminForm
 from .context import get_current_tenant_key
 from .models import TenantSite
 from .modules import BASE_MODULES, configuration_payload, resolve_modules
+from .presentation import normalized_sidebar_navigation
 from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
 
 
@@ -141,6 +142,10 @@ class ModuleConfigurationTests(TestCase):
                 "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
                 "module_preset": "restaurant",
                 "enabled_modules": ["orders", "menu_management"],
+                "sidebar_navigation": (
+                    "Kitchen: menu_management\nSales: orders\nSettings: settings"
+                ),
+                "dashboard_widgets": ["tools", "recent"],
                 "admin_theme": "{}",
             }
         )
@@ -156,6 +161,53 @@ class ModuleConfigurationTests(TestCase):
         self.assertIn("orders", presets["restaurant"])
         self.assertIn("tenants/admin/tenant_modules.js", str(form.media))
         self.assertEqual(form.cleaned_data["admin_theme"], DEFAULT_ADMIN_THEME)
+        self.assertEqual(
+            form.cleaned_data["sidebar_navigation"],
+            [
+                {"label": "Kitchen", "items": ["menu_management"]},
+                {"label": "Sales", "items": ["orders"]},
+                {"label": "Settings", "items": ["settings"]},
+            ],
+        )
+        self.assertEqual(form.cleaned_data["dashboard_widgets"], ["tools", "recent"])
+
+    def test_sidebar_navigation_restores_enabled_tools_without_reordering_custom_items(
+        self,
+    ):
+        navigation = normalized_sidebar_navigation(
+            [
+                {"label": "Kitchen", "items": ["menu_management"]},
+                {"label": "Settings", "items": ["settings"]},
+            ],
+            [*BASE_MODULES, "orders", "menu_management"],
+        )
+
+        self.assertEqual(
+            navigation[0], {"label": "Kitchen", "items": ["menu_management"]}
+        )
+        self.assertEqual(
+            navigation[1], {"label": "Settings", "items": ["settings"]}
+        )
+        self.assertEqual(navigation[2], {"label": "Sales", "items": ["orders"]})
+
+    def test_sidebar_navigation_form_rejects_duplicate_items(self):
+        form = TenantSiteAdminForm(
+            data={
+                "name": "Duplicate Layout",
+                "tenant_key": "duplicate-layout",
+                "domain": "duplicate.example",
+                "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
+                "module_preset": "restaurant",
+                "enabled_modules": ["orders"],
+                "sidebar_navigation": "Sales: orders\nAgain: orders",
+                "admin_theme": "{}",
+            }
+        )
+
+        self.assertFalse(form.is_valid())
+        self.assertIn("listed more than once", str(form.errors))
 
     def test_admin_theme_is_prefilled_and_preserves_custom_values(self):
         form = TenantSiteAdminForm()

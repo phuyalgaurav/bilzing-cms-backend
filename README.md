@@ -22,6 +22,7 @@ Daily content and business operations belong in the tenant admin frontend.
 | Use the tenant admin | [Tenant admin guide](docs/admin_guide.md) |
 | Understand every module | [Module reference](docs/modules.md) |
 | Integrate a consumer frontend | [Consumer frontend guide](docs/user_frontend_integration.md) |
+| Track consumer traffic and CRM conversions | [Analytics guide](docs/analytics.md) |
 | Look up raw routes | [API reference](docs/api_endpoints.md) |
 | Understand roles and permissions | [RBAC](docs/rbac.md) |
 | Deploy and operate production | [Deployment](docs/deployment.md) |
