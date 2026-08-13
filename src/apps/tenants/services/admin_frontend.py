@@ -12,6 +12,17 @@ class AdminFrontendConfigurationError(RuntimeError):
     pass
 
 
+def admin_domain_for(site_domain):
+    """Return the dedicated hostname used by a tenant's CMS admin frontend."""
+
+    domain = str(site_domain or "").lower().strip().strip(".")
+    if not domain:
+        raise AdminFrontendConfigurationError(
+            "A tenant domain is required to create an admin deployment"
+        )
+    return domain if domain.startswith("admin.") else f"admin.{domain}"
+
+
 def deploy_tenant_admin(tenant):
     """Deploy one configured instance of the canonical admin frontend."""
     mode = settings.ADMIN_PANEL_DEPLOYMENT_MODE.lower().strip()
@@ -33,7 +44,7 @@ def deploy_tenant_admin(tenant):
             tenant.admin_theme,
             tenant.module_preset,
             tenant.enabled_modules,
-            tenant.domain,
+            admin_domain_for(tenant.domain),
         )
     else:
         raise AdminFrontendConfigurationError(
@@ -51,7 +62,7 @@ def delete_tenant_admin(tenant):
         return delete_tenant_admin_locally(tenant.tenant_key)
     if provider != "vercel":
         raise AdminFrontendConfigurationError("Unknown admin deployment provider")
-    domain = tenant.admin_deployment_domain or tenant.domain
+    domain = tenant.admin_deployment_domain or admin_domain_for(tenant.domain)
     return delete_tenant_admin_from_vercel(tenant.tenant_key, domain)
 
 

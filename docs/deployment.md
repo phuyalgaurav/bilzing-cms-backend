@@ -84,7 +84,10 @@ The backend creates one Vercel project per tenant. Requirements:
 
 Vercel first accepts the deployment. Then Cloudflare DNS is created. The
 branded custom domain becomes `admin_frontend_url` after managed DNS succeeds;
-the generated `vercel.app` URL remains deployment metadata.
+the hostname is always namespaced as `admin.<tenant-domain>` (for example,
+`admin.ganapati-bakers.bilzing.com`) so the tenant's public website domain is
+never attached to or removed from the admin deployment. The generated
+`vercel.app` URL remains deployment metadata.
 
 Deleting a deployment detaches the custom domain, deletes the project, then
 removes managed DNS. Deleting the tenant additionally removes data and media.

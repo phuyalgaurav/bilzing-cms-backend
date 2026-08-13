@@ -5,13 +5,14 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from django.core import mail
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase, override_settings
-from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
 
 from apps.users.models import CustomUser
+from config.r2 import normalize_r2_endpoint
 
 from .admin import TenantSiteAdmin, TenantSiteAdminForm
 from .context import get_current_tenant_key
@@ -20,6 +21,30 @@ from .modules import BASE_MODULES, configuration_payload, resolve_modules
 from .presentation import normalized_sidebar_navigation
 from .storage import TenantBrandingStorage
 from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
+
+
+class R2ConfigurationTests(SimpleTestCase):
+    def test_account_endpoint_is_left_unchanged(self):
+        self.assertEqual(
+            normalize_r2_endpoint(
+                "https://account.r2.cloudflarestorage.com", "bilzing"
+            ),
+            "https://account.r2.cloudflarestorage.com",
+        )
+
+    def test_bucket_suffix_is_removed_from_s3_endpoint(self):
+        self.assertEqual(
+            normalize_r2_endpoint(
+                "https://account.r2.cloudflarestorage.com/bilzing/", "bilzing"
+            ),
+            "https://account.r2.cloudflarestorage.com",
+        )
+
+    def test_unrelated_endpoint_path_is_preserved(self):
+        self.assertEqual(
+            normalize_r2_endpoint("https://storage.example.com/s3", "bilzing"),
+            "https://storage.example.com/s3",
+        )
 
 
 class TenantCleanupTests(SimpleTestCase):
@@ -402,6 +427,43 @@ class ModuleConfigurationTests(TestCase):
     ADMIN_PANEL_REPOSITORY="123456789",
 )
 class VercelServiceTests(SimpleTestCase):
+    def test_admin_domain_is_namespaced_below_the_public_site_domain(self):
+        from .services.admin_frontend import admin_domain_for
+
+        self.assertEqual(
+            admin_domain_for("ganapati-bakers.bilzing.com"),
+            "admin.ganapati-bakers.bilzing.com",
+        )
+        self.assertEqual(
+            admin_domain_for("admin.ganapati-bakers.bilzing.com"),
+            "admin.ganapati-bakers.bilzing.com",
+        )
+
+    @override_settings(ADMIN_PANEL_DEPLOYMENT_MODE="vercel")
+    @patch("apps.tenants.services.admin_frontend.deploy_tenant_admin_to_vercel")
+    def test_new_deployment_uses_dedicated_admin_subdomain(self, deploy):
+        from .services.admin_frontend import deploy_tenant_admin
+
+        deploy.return_value = {
+            "url": "https://admin.ganapati-bakers.bilzing.com",
+            "domain": "admin.ganapati-bakers.bilzing.com",
+        }
+        tenant = Mock(
+            tenant_key="ganapati-bakers",
+            domain="ganapati-bakers.bilzing.com",
+            admin_theme={},
+            module_preset="restaurant",
+            enabled_modules=BASE_MODULES,
+        )
+
+        result = deploy_tenant_admin(tenant)
+
+        self.assertEqual(result["provider"], "vercel")
+        self.assertEqual(
+            deploy.call_args.args[-1],
+            "admin.ganapati-bakers.bilzing.com",
+        )
+
     @patch("apps.tenants.services.admin_frontend.delete_tenant_admin_from_vercel")
     def test_deletion_uses_the_domain_recorded_by_the_deployment(self, delete):
         from .services.admin_frontend import delete_tenant_admin
@@ -416,6 +478,21 @@ class VercelServiceTests(SimpleTestCase):
         delete_tenant_admin(tenant)
 
         delete.assert_called_once_with("acme", "deployed.example.com")
+
+    @patch("apps.tenants.services.admin_frontend.delete_tenant_admin_from_vercel")
+    def test_deletion_fallback_never_targets_the_public_site_domain(self, delete):
+        from .services.admin_frontend import delete_tenant_admin
+
+        tenant = Mock(
+            tenant_key="acme",
+            domain="acme.bilzing.com",
+            admin_deployment_domain="",
+            admin_deployment_provider="vercel",
+        )
+
+        delete_tenant_admin(tenant)
+
+        delete.assert_called_once_with("acme", "admin.acme.bilzing.com")
 
     @override_settings(ADMIN_PANEL_REPOSITORY="phuyalgaurav/bilzing-cms-admin")
     @patch("apps.tenants.services.vercel.requests.post")
