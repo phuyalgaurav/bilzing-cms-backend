@@ -362,72 +362,26 @@ class ModuleConfigurationTests(TestCase):
             [heading for heading, _options in TenantSiteAdmin.fieldsets],
         )
 
-    def test_structured_theme_controls_are_authoritative(self):
-        form = TenantSiteAdminForm(
-            data={
-                "name": "Controlled Theme",
-                "tenant_key": "controlled-theme",
-                "domain": "controlled-theme.example",
-                "admin_email": "owner@example.com",
-                "admin_password": "A9!River-Cobalt-Quartz-726",
-                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
-                "module_preset": "general_business",
-                "enabled_modules": [],
-                "admin_theme": json.dumps(default_admin_theme()),
-                "brand_name": "Northstar Console",
-                "primary_color": "#112233",
-                "content_width": "full",
-                "density": "compact",
-                "show_sidebar_search": "on",
-            }
-        )
+    def test_theme_is_exposed_only_as_authoritative_json(self):
+        form = TenantSiteAdminForm()
 
-        self.assertTrue(form.is_valid(), form.errors)
-        theme = form.cleaned_data["admin_theme"]
-        self.assertEqual(theme["brand_name"], "Northstar Console")
-        self.assertEqual(theme["primary_color"], "#112233")
-        self.assertEqual(theme["content_width"], "full")
-        self.assertEqual(theme["density"], "compact")
-        self.assertTrue(theme["show_sidebar_search"])
-        self.assertFalse(theme["show_breadcrumbs"])
+        self.assertIn("admin_theme", form.fields)
+        for duplicate_field in (
+            "brand_name",
+            "primary_color",
+            "font_family",
+            "content_width",
+            "show_sidebar_search",
+            "login_message",
+            "support_url",
+        ):
+            self.assertNotIn(duplicate_field, form.fields)
 
-    def test_direct_theme_json_edit_is_authoritative_over_visual_controls(self):
+    def test_direct_theme_json_edit_is_saved_without_duplicate_controls(self):
+        tenant = self._tenant("json-theme")
         theme = default_admin_theme()
         theme["primary_color"] = "#d4ff00"
         theme["brand_name"] = "JSON-controlled admin"
-        form = TenantSiteAdminForm(
-            data={
-                "name": "JSON Theme",
-                "tenant_key": "json-theme",
-                "domain": "json-theme.example",
-                "admin_email": "owner@example.com",
-                "admin_password": "A9!River-Cobalt-Quartz-726",
-                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
-                "module_preset": "general_business",
-                "enabled_modules": [],
-                "admin_theme": json.dumps(theme),
-                "primary_color": "#112233",
-                "brand_name": "Visual value",
-            }
-        )
-
-        self.assertTrue(form.is_valid(), form.errors)
-        self.assertEqual(form.cleaned_data["admin_theme"]["primary_color"], "#d4ff00")
-        self.assertEqual(
-            form.cleaned_data["admin_theme"]["brand_name"],
-            "JSON-controlled admin",
-        )
-
-    def test_existing_tenant_json_edit_does_not_need_browser_source_marker(self):
-        tenant = self._tenant("existing-json-theme")
-        theme = default_admin_theme()
-        theme.update(
-            {
-                "primary_color": "#b23a5c",
-                "background_color": "#1a0e12",
-                "heading_font_family": "Fraunces",
-            }
-        )
         form = TenantSiteAdminForm(
             instance=tenant,
             data={
@@ -440,20 +394,14 @@ class ModuleConfigurationTests(TestCase):
                 "module_preset": tenant.module_preset,
                 "enabled_modules": tenant.enabled_modules,
                 "admin_theme": json.dumps(theme),
-                "primary_color": "#2563eb",
-                "background_color": "#f5f6f8",
-                "heading_font_family": "Geist",
-            },
+            }
         )
 
         self.assertTrue(form.is_valid(), form.errors)
-        self.assertEqual(form.cleaned_data["admin_theme"]["primary_color"], "#b23a5c")
-        self.assertEqual(
-            form.cleaned_data["admin_theme"]["background_color"], "#1a0e12"
-        )
-        self.assertEqual(
-            form.cleaned_data["admin_theme"]["heading_font_family"], "Fraunces"
-        )
+        form.save()
+        tenant.refresh_from_db()
+        self.assertEqual(tenant.admin_theme["primary_color"], "#d4ff00")
+        self.assertEqual(tenant.admin_theme["brand_name"], "JSON-controlled admin")
 
 
 @override_settings(

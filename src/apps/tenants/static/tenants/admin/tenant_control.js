@@ -12,30 +12,6 @@
       title.after(subtitle);
     }
 
-    const colorIds = ["primary_color", "secondary_color", "accent_color", "background_color", "surface_color", "text_color", "muted_text_color", "border_color"];
-    const preview = document.createElement("aside");
-    preview.className = "tenant-theme-preview";
-    preview.innerHTML = '<span class="tenant-preview-logo">A</span><span><strong>Admin preview</strong><small>Workspace navigation</small></span><button type="button">Primary action</button>';
-    const firstColor = document.getElementById("id_primary_color")?.closest("fieldset");
-    firstColor?.querySelector("h2")?.after(preview);
-
-    function updatePreview() {
-      const value = (id, fallback) => document.getElementById(`id_${id}`)?.value || fallback;
-      preview.style.setProperty("--preview-primary", value("primary_color", "#2563eb"));
-      preview.style.setProperty("--preview-bg", value("background_color", "#f5f6f8"));
-      preview.style.setProperty("--preview-surface", value("surface_color", "#fff"));
-      preview.style.setProperty("--preview-text", value("text_color", "#171717"));
-      preview.style.setProperty("--preview-muted", value("muted_text_color", "#737373"));
-      preview.style.setProperty("--preview-border", value("border_color", "#e4e4e7"));
-      preview.style.setProperty("--preview-radius", value("border_radius", "12px"));
-      preview.querySelector("strong").textContent = value("brand_name", "Content Studio");
-      preview.querySelector("small").textContent = document.getElementById("id_name")?.value || "Workspace navigation";
-    }
-    for (const id of [...colorIds, "border_radius", "brand_name", "name"]) {
-      document.getElementById(`id_${id}`)?.addEventListener("input", updatePreview);
-    }
-    updatePreview();
-
     for (const fieldset of document.querySelectorAll("fieldset")) {
       const heading = fieldset.querySelector(":scope > h2");
       if (heading?.textContent.trim() === "Public website access") {
