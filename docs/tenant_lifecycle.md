@@ -84,6 +84,11 @@ fallback variables need refreshing. Runtime tenant configuration is loaded from
 `/api/v1/tenant-config/`, so branding changes can appear without a source-code
 fork. Disabled module APIs return `404`, and the admin hides their navigation.
 
+Admin presentation is edited through the single Theme JSON field. The entire
+validated object is authoritative; stale visual form controls are not merged
+back into it. R2 logo, favicon, and login-background uploads replace only their
+matching URL when the upload itself changes.
+
 ## Delete a tenant
 
 Tenant deletion is intentionally destructive. The cleanup service removes:

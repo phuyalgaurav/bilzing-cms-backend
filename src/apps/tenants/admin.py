@@ -50,23 +50,13 @@ THEME_URL_KEYS = (
 User = get_user_model()
 
 
-def theme_color_field(label):
-    return forms.RegexField(
-        regex=COLOR_PATTERN,
-        required=False,
-        widget=forms.TextInput(attrs={"type": "color"}),
-        label=label,
-        error_messages={"invalid": "Enter a valid hex, rgb(), or rgba() color."},
-    )
-
-
 class TenantSiteAdminForm(forms.ModelForm):
     admin_theme = forms.JSONField(
         required=False,
         label="Theme JSON",
         help_text=(
-            "The persisted tenant-admin theme object. Visual controls above edit "
-            "this JSON; edit it directly for supported extensions."
+            "The authoritative tenant-admin theme object. Edit this JSON and save; "
+            "there is no second set of visual values that can overwrite it."
         ),
         widget=JSONEditorWidget(height="360px"),
     )
@@ -86,30 +76,6 @@ class TenantSiteAdminForm(forms.ModelForm):
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
         label="Confirm admin password",
     )
-    brand_name = forms.CharField(required=False, label="Admin product name")
-    support_url = forms.URLField(required=False, label="Help and support URL")
-    primary_color = theme_color_field("Primary color")
-    secondary_color = theme_color_field("Secondary color")
-    accent_color = theme_color_field("Accent color")
-    background_color = theme_color_field("Page background")
-    surface_color = theme_color_field("Card and sidebar surface")
-    text_color = theme_color_field("Primary text")
-    muted_text_color = theme_color_field("Muted text")
-    border_color = theme_color_field("Borders")
-    brand_contrast_color = theme_color_field("Text on primary color")
-    danger_color = theme_color_field("Destructive actions")
-    font_family = forms.CharField(required=False, label="Body font stack")
-    heading_font_family = forms.CharField(required=False, label="Heading font stack")
-    border_radius = forms.RegexField(regex=RADIUS_PATTERN, required=False, label="Corner radius", help_text="CSS length such as 8px or 0.75rem.", error_messages={"invalid": "Use px, rem, or em, such as 0.75rem."})
-    sidebar_position = forms.ChoiceField(required=False, choices=(("left", "Left"), ("right", "Right")), label="Sidebar position")
-    sidebar_style = forms.ChoiceField(required=False, choices=(("solid", "Solid"), ("soft", "Soft")), label="Sidebar style")
-    content_width = forms.ChoiceField(required=False, choices=(("standard", "Standard"), ("wide", "Wide"), ("full", "Full width")), label="Content width")
-    density = forms.ChoiceField(required=False, choices=(("compact", "Compact"), ("comfortable", "Comfortable"), ("spacious", "Spacious")), label="Interface density")
-    show_workspace_name = forms.BooleanField(required=False, label="Show workspace name")
-    show_breadcrumbs = forms.BooleanField(required=False, label="Show breadcrumbs")
-    show_sidebar_search = forms.BooleanField(required=False, label="Show sidebar search")
-    default_sidebar_collapsed = forms.BooleanField(required=False, label="Collapse sidebar by default")
-    login_message = forms.CharField(required=False, widget=forms.Textarea(attrs={"rows": 2}), label="Login page message")
     enabled_modules = forms.MultipleChoiceField(
         choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
         widget=forms.CheckboxSelectMultiple,
@@ -205,13 +171,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             )
             self.initial["dashboard_widgets"] = default_dashboard_widgets()
             self._set_public_capability_initial({})
-        theme = normalized_admin_theme(
-            self.initial.get("admin_theme") or getattr(self.instance, "admin_theme", None)
-        )
-        for key in default_admin_theme():
-            if key in self.fields:
-                self.initial[key] = theme[key]
-
     def _set_public_capability_initial(self, overrides):
         read = []
         create = []
@@ -322,26 +281,6 @@ class TenantSiteAdminForm(forms.ModelForm):
 
     def clean(self):
         cleaned_data = super().clean()
-        theme = cleaned_data.get("admin_theme")
-        if isinstance(theme, dict):
-            structured_keys = tuple(default_admin_theme())
-            stored_theme = (
-                normalized_admin_theme(self.instance.admin_theme)
-                if self.instance and self.instance.pk
-                else default_admin_theme()
-            )
-            # The JSON widget is authoritative whenever its submitted value
-            # differs from the persisted theme. This comparison is deliberately
-            # server-side: django-json-widget updates a hidden textarea without
-            # dispatching a reliable DOM change event. If JSON is unchanged,
-            # merge the convenient structured controls into it.
-            if theme == stored_theme and any(
-                key in self.data for key in structured_keys
-            ):
-                for key in structured_keys:
-                    if key in cleaned_data:
-                        theme[key] = cleaned_data[key]
-            cleaned_data["admin_theme"] = theme
         navigation = cleaned_data.get("sidebar_navigation")
         enabled_modules = cleaned_data.get("enabled_modules")
         if isinstance(navigation, list) and enabled_modules is not None:
@@ -497,31 +436,13 @@ class TenantSiteAdmin(admin.ModelAdmin):
             {
                 "fields": (
                     "provision_admin_frontend",
-                    "brand_name",
                     "admin_logo",
                     "admin_favicon",
                     "admin_login_background",
-                    "login_message",
-                    "support_url",
-                ),
-                "description": "Upload tenant branding once. Files are stored in the configured S3-compatible R2 bucket and loaded at runtime without redeployment.",
-            },
-        ),
-        (
-            "Colors and typography",
-            {
-                "fields": (
-                    ("primary_color", "brand_contrast_color"),
-                    ("secondary_color", "accent_color"),
-                    ("background_color", "surface_color"),
-                    ("text_color", "muted_text_color"),
-                    ("border_color", "danger_color"),
-                    ("font_family", "heading_font_family"),
-                    "border_radius",
                 ),
                 "description": (
-                    "These controls write directly into Theme JSON below. "
-                    "Use the JSON editor for supported advanced theme keys."
+                    "Upload tenant images to R2. A changed upload replaces only "
+                    "its matching URL in Theme JSON."
                 ),
             },
         ),
@@ -530,21 +451,9 @@ class TenantSiteAdmin(admin.ModelAdmin):
             {
                 "fields": ("admin_theme",),
                 "description": (
-                    "This is the saved runtime theme object delivered to the tenant "
-                    "admin through /api/v1/tenant-config/."
-                ),
-            },
-        ),
-        (
-            "Layout and behavior",
-            {
-                "fields": (
-                    ("sidebar_position", "sidebar_style"),
-                    ("content_width", "density"),
-                    "show_workspace_name",
-                    "show_breadcrumbs",
-                    "show_sidebar_search",
-                    "default_sidebar_collapsed",
+                    "The single source of truth delivered to the tenant admin by "
+                    "/api/v1/tenant-config/. Colors, fonts, layout, behavior, "
+                    "messages, and support links are all saved from this JSON."
                 ),
             },
         ),
@@ -615,7 +524,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
         theme_changed = False
         for field, theme_key in branding_fields.items():
             asset = getattr(obj, field)
-            if asset:
+            if field in form.changed_data and asset:
                 theme[theme_key] = asset.url
                 theme_changed = True
             elif field in form.changed_data:

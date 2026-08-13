@@ -29,6 +29,16 @@ deployment key.
 
 ## Theme
 
+The Django Tenant Site form exposes one authoritative **Theme JSON** editor.
+There are no duplicate color, typography, or layout inputs to merge at save
+time. The validated JSON is persisted as one object and returned by
+`/api/v1/tenant-config/`.
+
+Logo, favicon, and login-background uploads remain separate because their files
+must be stored in R2. Those controls update only their corresponding URL key
+when the upload is replaced or cleared; an unchanged upload never rewrites a
+JSON edit.
+
 Supported keys:
 
 ```json
