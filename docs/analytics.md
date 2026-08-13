@@ -68,6 +68,26 @@ limited to 8 KB.
 
 Use the same names across every consumer site so reporting remains comparable.
 
+## Admin reporting
+
+`GET /api/v1/admin/analytics/summary/?days=30` returns a tenant-scoped report
+for 7, 30, 90, 180, or 365 days. The response includes:
+
+- current and previous-period traffic totals with percentage comparisons;
+- unique visitors, new/returning visitors, sessions, pages per session,
+  engagement, bounce rate, average session duration, and converted visitors;
+- daily audience and conversion-rate trends;
+- first-touch sources, campaigns, devices, and landing pages;
+- top pages, conversion actions, the visitor journey, and tracked conversion
+  value grouped by currency;
+- current record counts and period activity for every enabled CMS module.
+
+Acquisition is attributed from the first page view in each session. Send stable,
+opaque `visitor_id` and `session_id` values on every event for reliable unique,
+returning, engagement, and first-touch reporting. A conversion rate counts
+distinct converted visitors rather than total conversion events, so one visitor
+performing several actions cannot inflate the rate above 100%.
+
 | Stage | Event | When to send | Useful non-personal metadata |
 | --- | --- | --- | --- |
 | Acquisition | `page_view` | A page becomes visible | route/template name |
@@ -83,6 +103,8 @@ Use the same names across every consumer site so reporting remains comparable.
 | Conversion | `order_requested` | Order request succeeds | resource, record ID, item ID |
 | Conversion | `booking_requested` | Booking succeeds | resource, record ID |
 | Conversion | `quote_requested` | Quote request succeeds | resource, record ID |
+| Conversion | `application_submitted` | Application record succeeds | resource, record ID |
+| Conversion | `review_submitted` | Moderated review succeeds | resource, record ID, rating |
 | Conversion | `phone_clicked` | A `tel:` link is used | placement/CTA label |
 | Conversion | `directions_clicked` | A map/directions link is used | placement/branch ID |
 
@@ -118,8 +140,8 @@ jurisdiction and remain the site operator's responsibility.
 - **Sessions**: distinct non-empty session IDs in the selected period.
 - **Page views**: count of `page_view` events.
 - **Conversions**: count of standardized conversion events.
-- **Conversion rate**: conversions divided by visitors. One visitor can
-  convert more than once, so the rate can exceed 100%.
+- **Conversion rate**: distinct visitors with at least one conversion divided
+  by distinct visitors. Repeated actions by one person do not inflate the rate.
 - **Bounce rate**: sessions with exactly one page view and no engagement or
   conversion event, divided by all identified sessions.
 - **Acquisition source**: `utm_source`, then detected referrer source, then
@@ -160,3 +182,27 @@ kept for attribution and investigation; dashboard queries remain tenant-scoped.
 For database growth, define a tenant-appropriate retention policy and archive
 or delete expired raw events in an operational job. Aggregated dashboard ranges
 do not themselves remove old rows.
+
+## Release and end-to-end verification
+
+Analytics spans three independently deployed systems. Release contract changes
+in this order so no consumer sends fields that the live API cannot accept:
+
+1. Run backend analytics and tenant tests, then release the backend through
+   `dev` to a reviewed pull request into protected `main`.
+2. Verify the live summary endpoint before releasing the tenant-admin UI that
+   consumes the expanded response.
+3. Release each consumer tracker and verify its same-origin proxy against the
+   live capability directory.
+4. Redeploy existing generated tenant admins; updating the admin template
+   repository alone does not rebuild already-created tenant deployments.
+
+A production smoke test is complete only when all of these are true:
+
+- capability discovery advertises `analytics/events` as public-create;
+- a synthetic, non-personal event returns `202` through the consumer proxy;
+- the event changes the authenticated tenant summary, proving ingestion and
+  aggregation rather than merely proving proxy acceptance;
+- the live tenant admin renders traffic and conversion charts without a client
+  exception;
+- the consumer request contains no personal form fields or admin credential.

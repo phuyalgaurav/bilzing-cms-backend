@@ -1,3 +1,4 @@
+from datetime import timedelta
 from typing import ClassVar
 from unittest.mock import patch
 
@@ -7,6 +8,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connections
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.exceptions import Throttled
 from rest_framework.test import APIClient, APIRequestFactory
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -1105,6 +1107,107 @@ class TenantIsolationAPITests(TransactionTestCase):
                 ).count(),
                 1,
             )
+
+    def test_analytics_reports_comparisons_engagement_and_first_touch_acquisition(self):
+        now = timezone.now()
+        analytics_event = resource_model("analytics", "events")
+        with tenant_context(self.tenant_key):
+            analytics_event.objects.create(
+                title="Previous visit",
+                slug="previous-visit",
+                visitor_id="visitor_returning_123",
+                session_id="session_previous_123",
+                event_name="page_view",
+                path="/",
+                occurred_at=now - timedelta(days=40),
+            )
+            analytics_event.objects.create(
+                title="Current landing",
+                slug="current-landing",
+                visitor_id="visitor_returning_123",
+                session_id="session_current_123",
+                event_name="page_view",
+                path="/menu",
+                landing_page="/menu",
+                utm_source="instagram",
+                utm_campaign="summer-cakes",
+                device_type="mobile",
+                occurred_at=now - timedelta(days=2),
+            )
+            analytics_event.objects.create(
+                title="Current second page",
+                slug="current-second-page",
+                visitor_id="visitor_returning_123",
+                session_id="session_current_123",
+                event_name="page_view",
+                path="/cakes",
+                source="ignored-after-first-touch",
+                device_type="mobile",
+                occurred_at=now - timedelta(days=2, minutes=-1),
+            )
+            analytics_event.objects.create(
+                title="Current engagement",
+                slug="current-engagement",
+                visitor_id="visitor_returning_123",
+                session_id="session_current_123",
+                event_name="engagement",
+                path="/cakes",
+                duration_ms=30000,
+                occurred_at=now - timedelta(days=2, minutes=-2),
+            )
+            analytics_event.objects.create(
+                title="Current conversion",
+                slug="current-conversion",
+                visitor_id="visitor_returning_123",
+                session_id="session_current_123",
+                event_name="order_requested",
+                path="/cakes",
+                value=1500,
+                currency="NPR",
+                occurred_at=now - timedelta(days=2, minutes=-3),
+            )
+            analytics_event.objects.create(
+                title="Current bounce",
+                slug="current-bounce",
+                visitor_id="visitor_new_123",
+                session_id="session_bounce_123",
+                event_name="page_view",
+                path="/about",
+                referrer="https://www.google.com/search?q=bakery",
+                device_type="desktop",
+                occurred_at=now - timedelta(days=1),
+            )
+
+        token = self.tenant_token(TenantRole.VIEWER)
+        response = self.client.get(
+            "/api/v1/admin/analytics/summary/?days=30",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        self.assertEqual(response.status_code, 200, response.json())
+        data = response.json()
+        self.assertEqual(data["totals"]["visitors"], 2)
+        self.assertEqual(data["totals"]["returning_visitors"], 1)
+        self.assertEqual(data["totals"]["sessions"], 2)
+        self.assertEqual(data["totals"]["pages_per_session"], 1.5)
+        self.assertEqual(data["totals"]["converted_visitors"], 1)
+        self.assertEqual(data["totals"]["conversion_rate"], 50.0)
+        self.assertEqual(data["totals"]["engagement_rate"], 50.0)
+        self.assertEqual(data["totals"]["bounce_rate"], 50.0)
+        self.assertEqual(data["comparison"]["visitors"]["previous"], 1)
+        self.assertEqual(data["comparison"]["visitors"]["change_percent"], 100.0)
+        self.assertEqual(data["sources"][0]["source"], "google.com")
+        self.assertCountEqual(
+            [item["device"] for item in data["devices"]], ["mobile", "desktop"]
+        )
+        self.assertEqual(data["campaigns"][0]["campaign"], "summer-cakes")
+        self.assertEqual(
+            {item["path"]: item["sessions"] for item in data["landing_pages"]}["/menu"],
+            1,
+        )
+        self.assertEqual(data["conversion_value"][0]["currency"], "NPR")
+        self.assertEqual(float(data["conversion_value"][0]["value"]), 1500.0)
 
     def test_public_cannot_submit_to_read_only_resource(self):
         self.enable_modules("service_catalog")
