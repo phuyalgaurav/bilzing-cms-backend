@@ -20,9 +20,15 @@ def record_activity(request, resource_path, record, event, changes=None):
     if getattr(request, "user", None) and request.user.is_authenticated:
         actor = request.user.email or ""
     normalized_changes = json.loads(json.dumps(changes or {}, default=str))
+    record_identifier = (
+        getattr(record, "slug", "")
+        or getattr(record, "email", "")
+        or getattr(record, "name", "")
+        or record.pk
+    )
     return CmsRecordActivity.objects.create(
         resource_path=resource_path,
-        record_slug=record.slug,
+        record_slug=str(record_identifier),
         event=event,
         actor_email=actor,
         changes=normalized_changes,
@@ -50,12 +56,11 @@ def move_record_context(resource_path, old_slug, new_slug):
 
 
 def delete_record_context(resource_path, record_slug):
-    """Delete generic context and stored files when its owning record is deleted."""
+    """Delete mutable record context while preserving its immutable activity log."""
     lookup = {"resource_path": resource_path, "record_slug": record_slug}
     attachments = list(CmsRecordAttachment.objects.filter(**lookup))
     CmsRecordTag.objects.filter(**lookup).delete()
     CmsRecordNote.objects.filter(**lookup).delete()
-    CmsRecordActivity.objects.filter(**lookup).delete()
     CmsRecordAttachment.objects.filter(**lookup).delete()
     CmsWorkflowLink.objects.filter(
         Q(source_path=resource_path, source_slug=record_slug)

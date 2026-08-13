@@ -14,10 +14,16 @@ Interactive schemas are available at `/swagger/` and `/redoc/`.
 | GET | `/api/v1/tenant-config/` | Public | Branding, preset, and enabled module keys. |
 | GET | `/api/v1/public/modules/` | Public | Public-readable/submittable resources only. |
 | GET | `/api/v1/admin/modules/` | Viewer+ | Enabled admin resources, fields, workflows, and current `allowed_actions`. |
+| GET | `/api/v1/admin/activity/` | Viewer+ | Permission-aware audit log with resource, record, action, actor, and timestamp. |
 | GET | `/api/v1/rate-limits/` | Public | Current DRF throttle policies and 429 response contract. |
 
 Start every consumer integration with tenant capabilities and every admin
 session with the admin module directory. Do not guess endpoint names.
+
+The activity endpoint is paginated and accepts `page`, `page_size`, `search`,
+`resource_path`, `event`, and `actor_email`. Its `facets` object contains the
+available resource, event, and actor filters for the signed-in member. Audit
+rows from resources the member cannot view are excluded.
 
 ## Authentication
 
