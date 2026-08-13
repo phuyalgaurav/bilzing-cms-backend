@@ -278,7 +278,26 @@ the feature is disabled for that tenant.
 - There is no public webhook for frontend tag invalidation; use time-based
   revalidation unless you add a separately authenticated integration.
 
-## 10. Error handling
+## 10. First-party analytics
+
+When Analytics is enabled, discover the `analytics/events` public-create
+resource from tenant capabilities and send through a same-origin server route.
+Do not expose the CMS URL or accept a visitor-controlled tenant key in browser
+code.
+
+Each event should have a unique `client_event_id`, stable opaque `visitor_id`,
+tab-session `session_id`, lower-case snake-case `event_name`, ISO timestamp,
+path, first-touch attribution, device class, and non-personal metadata. Capture
+active page duration separately from Web Vital values; performance measurements
+must not be added to session duration.
+
+Emit business conversions only after their authoritative public-create request
+succeeds. Include the returned resource and record ID, never the submitted
+name, email, phone, address, notes, or other personal fields. Use
+`docs/analytics.md` for the canonical event taxonomy, summary definitions,
+privacy constraints, and production verification procedure.
+
+## 11. Error handling
 
 | Status | Consumer behavior |
 | --- | --- |
@@ -291,7 +310,7 @@ the feature is disabled for that tenant.
 An empty array is a valid result. Optional home-page sections should disappear
 cleanly rather than failing the entire page.
 
-## 11. Security checklist
+## 12. Security checklist
 
 - Use only endpoints returned as public by capabilities.
 - Never place access/refresh tokens or backend secrets in a browser bundle.
@@ -303,7 +322,7 @@ cleanly rather than failing the entire page.
 - Verify draft/private records never appear publicly.
 - Use HTTPS and exact production CORS origins.
 
-## 12. Launch checklist
+## 13. Launch checklist
 
 1. Capabilities returns the expected tenant key.
 2. Every rendered route exists in the returned public contract.

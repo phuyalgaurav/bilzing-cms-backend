@@ -406,7 +406,6 @@ class ModuleConfigurationTests(TestCase):
                 "module_preset": "general_business",
                 "enabled_modules": [],
                 "admin_theme": json.dumps(theme),
-                "theme_source": "json",
                 "primary_color": "#112233",
                 "brand_name": "Visual value",
             }
@@ -417,6 +416,43 @@ class ModuleConfigurationTests(TestCase):
         self.assertEqual(
             form.cleaned_data["admin_theme"]["brand_name"],
             "JSON-controlled admin",
+        )
+
+    def test_existing_tenant_json_edit_does_not_need_browser_source_marker(self):
+        tenant = self._tenant("existing-json-theme")
+        theme = default_admin_theme()
+        theme.update(
+            {
+                "primary_color": "#b23a5c",
+                "background_color": "#1a0e12",
+                "heading_font_family": "Fraunces",
+            }
+        )
+        form = TenantSiteAdminForm(
+            instance=tenant,
+            data={
+                "name": tenant.name,
+                "tenant_key": tenant.tenant_key,
+                "domain": tenant.domain,
+                "admin_email": tenant.admin_email,
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
+                "module_preset": tenant.module_preset,
+                "enabled_modules": tenant.enabled_modules,
+                "admin_theme": json.dumps(theme),
+                "primary_color": "#2563eb",
+                "background_color": "#f5f6f8",
+                "heading_font_family": "Geist",
+            },
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data["admin_theme"]["primary_color"], "#b23a5c")
+        self.assertEqual(
+            form.cleaned_data["admin_theme"]["background_color"], "#1a0e12"
+        )
+        self.assertEqual(
+            form.cleaned_data["admin_theme"]["heading_font_family"], "Fraunces"
         )
 
 

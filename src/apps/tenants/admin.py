@@ -16,10 +16,10 @@ from django_json_widget.widgets import JSONEditorWidget
 
 from apps.cms.module_api import MODULE_APIS
 
-from .middleware import ADMIN_TENANT_SESSION_KEY
-from .models import DeploymentLog, TenantSite
 from .context import tenant_context
 from .databases import register_tenant_database, tenant_database_path
+from .middleware import ADMIN_TENANT_SESSION_KEY
+from .models import DeploymentLog, TenantSite
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
 from .presentation import (
     DASHBOARD_WIDGET_CHOICES,
@@ -69,11 +69,6 @@ class TenantSiteAdminForm(forms.ModelForm):
             "this JSON; edit it directly for supported extensions."
         ),
         widget=JSONEditorWidget(height="360px"),
-    )
-    theme_source = forms.CharField(
-        required=False,
-        initial="visual",
-        widget=forms.HiddenInput(),
     )
     admin_password = forms.CharField(
         required=False,
@@ -330,12 +325,18 @@ class TenantSiteAdminForm(forms.ModelForm):
         theme = cleaned_data.get("admin_theme")
         if isinstance(theme, dict):
             structured_keys = tuple(default_admin_theme())
-            # A direct JSON edit is an intentional advanced override. Otherwise
-            # the structured Django Admin controls write their values into the
-            # same JSON object on every save.
-            if (
-                cleaned_data.get("theme_source") != "json"
-                and any(key in self.data for key in structured_keys)
+            stored_theme = (
+                normalized_admin_theme(self.instance.admin_theme)
+                if self.instance and self.instance.pk
+                else default_admin_theme()
+            )
+            # The JSON widget is authoritative whenever its submitted value
+            # differs from the persisted theme. This comparison is deliberately
+            # server-side: django-json-widget updates a hidden textarea without
+            # dispatching a reliable DOM change event. If JSON is unchanged,
+            # merge the convenient structured controls into it.
+            if theme == stored_theme and any(
+                key in self.data for key in structured_keys
             ):
                 for key in structured_keys:
                     if key in cleaned_data:
@@ -408,10 +409,12 @@ class TenantSiteAdminForm(forms.ModelForm):
     class Media:
         # These form-specific assets are intentionally versioned. Production static files
         # are cached aggressively, so a new visual control must not reuse an old URL.
-        css = {"all": ("/static/tenants/admin/tenant_control.css?v=20260812-visual2",)}
-        js = (
+        css: ClassVar = {
+            "all": ("/static/tenants/admin/tenant_control.css?v=20260812-visual2",)
+        }
+        js: ClassVar = (
             "/static/tenants/admin/tenant_modules.js?v=20260812-visual2",
-            "/static/tenants/admin/tenant_control.js?v=20260813-theme-json",
+            "/static/tenants/admin/tenant_control.js?v=20260813-theme-runtime",
         )
 
 
@@ -525,7 +528,7 @@ class TenantSiteAdmin(admin.ModelAdmin):
         (
             "Theme JSON",
             {
-                "fields": ("admin_theme", "theme_source"),
+                "fields": ("admin_theme",),
                 "description": (
                     "This is the saved runtime theme object delivered to the tenant "
                     "admin through /api/v1/tenant-config/."
