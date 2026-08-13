@@ -366,6 +366,34 @@ class ModuleConfigurationTests(TestCase):
         self.assertTrue(theme["show_sidebar_search"])
         self.assertFalse(theme["show_breadcrumbs"])
 
+    def test_direct_theme_json_edit_is_authoritative_over_visual_controls(self):
+        theme = default_admin_theme()
+        theme["primary_color"] = "#d4ff00"
+        theme["brand_name"] = "JSON-controlled admin"
+        form = TenantSiteAdminForm(
+            data={
+                "name": "JSON Theme",
+                "tenant_key": "json-theme",
+                "domain": "json-theme.example",
+                "admin_email": "owner@example.com",
+                "admin_password": "A9!River-Cobalt-Quartz-726",
+                "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
+                "module_preset": "general_business",
+                "enabled_modules": [],
+                "admin_theme": json.dumps(theme),
+                "theme_source": "json",
+                "primary_color": "#112233",
+                "brand_name": "Visual value",
+            }
+        )
+
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data["admin_theme"]["primary_color"], "#d4ff00")
+        self.assertEqual(
+            form.cleaned_data["admin_theme"]["brand_name"],
+            "JSON-controlled admin",
+        )
+
 
 @override_settings(
     VERCEL_TOKEN="token",
