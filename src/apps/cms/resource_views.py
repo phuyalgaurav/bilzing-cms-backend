@@ -116,6 +116,7 @@ class AdminResourceViewSet(viewsets.ModelViewSet):
         record_activity(self.request, self.canonical_path, instance, "updated", changes)
 
     def perform_destroy(self, instance):
+        record_activity(self.request, self.canonical_path, instance, "deleted")
         delete_record_context(self.canonical_path, instance.slug)
         super().perform_destroy(instance)
 

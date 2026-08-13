@@ -136,7 +136,15 @@ class CmsRecordAttachmentSerializer(serializers.ModelSerializer):
 class CmsRecordActivitySerializer(serializers.ModelSerializer):
     class Meta:
         model = CmsRecordActivity
-        fields = ("id", "event", "actor_email", "changes", "created_at")
+        fields = (
+            "id",
+            "resource_path",
+            "record_slug",
+            "event",
+            "actor_email",
+            "changes",
+            "created_at",
+        )
         read_only_fields = fields
 
 

@@ -278,6 +278,15 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.tenant.refresh_from_db(using="default")
         self.assertEqual(self.tenant.role_permissions["sales"], permissions)
         self.assertEqual(self.tenant.role_permissions["super_admin"], ["*"])
+        with tenant_context(self.tenant_key):
+            role_activity = CmsRecordActivity.objects.filter(
+                resource_path="members",
+                record_slug=TenantRole.SALES,
+                event="permissions_updated",
+            ).first()
+        self.assertIsNotNone(role_activity)
+        self.assertEqual(role_activity.actor_email, "super_admin@example.com")
+        self.assertEqual(role_activity.changes["modules"], ["orders"])
 
     def test_role_policies_reject_non_super_admins(self):
         token = self.tenant_token(TenantRole.MANAGER)
@@ -833,11 +842,70 @@ class TenantIsolationAPITests(TransactionTestCase):
                     resource_path="services", record_slug="renamed-service"
                 ).exists()
             )
-            self.assertFalse(
+            self.assertTrue(
                 CmsRecordActivity.objects.filter(
                     resource_path="services", record_slug="renamed-service"
                 ).exists()
             )
+            self.assertEqual(
+                CmsRecordActivity.objects.filter(
+                    resource_path="services", record_slug="renamed-service"
+                ).first().event,
+                "deleted",
+            )
+
+    def test_admin_activity_lists_actor_and_respects_resource_permissions(self):
+        super_admin_token = self.tenant_token()
+        super_admin_headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {super_admin_token}",
+        }
+        created = self.client.post(
+            "/api/v1/admin/services/",
+            {
+                "title": "Audited service",
+                "slug": "audited-service",
+                "name": "Audited service",
+            },
+            format="json",
+            **super_admin_headers,
+        )
+        self.assertEqual(created.status_code, 201, created.json())
+        updated = self.client.patch(
+            "/api/v1/admin/services/audited-service/",
+            {"description": "Changed by an administrator."},
+            format="json",
+            **super_admin_headers,
+        )
+        self.assertEqual(updated.status_code, 200, updated.json())
+
+        activity = self.client.get(
+            "/api/v1/admin/activity/?page=1&page_size=1&search=audited",
+            **super_admin_headers,
+        )
+        self.assertEqual(activity.status_code, 200, activity.json())
+        self.assertEqual(activity.json()["count"], 2)
+        self.assertEqual(len(activity.json()["results"]), 1)
+        latest = activity.json()["results"][0]
+        self.assertEqual(latest["resource_path"], "services")
+        self.assertEqual(latest["record_slug"], "audited-service")
+        self.assertEqual(latest["event"], "updated")
+        self.assertEqual(latest["actor_email"], "super_admin@example.com")
+        self.assertIn("services", activity.json()["facets"]["resource_paths"])
+
+        sales_token = self.tenant_token(TenantRole.SALES)
+        restricted = self.client.get(
+            "/api/v1/admin/activity/?resource_path=services",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {sales_token}",
+        )
+        self.assertEqual(restricted.status_code, 200, restricted.json())
+        self.assertEqual(restricted.json()["count"], 0)
+
+        anonymous = self.client.get(
+            "/api/v1/admin/activity/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(anonymous.status_code, 401)
 
     def test_shared_admin_list_tools_paginate_bulk_export_and_import(self):
         token = self.tenant_token()

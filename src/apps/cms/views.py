@@ -5,8 +5,9 @@ from io import StringIO
 from django.http import HttpResponse
 from django.utils.text import slugify
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
-from rest_framework import filters, status, viewsets
+from rest_framework import filters, pagination, status, viewsets
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from django.utils.cache import patch_cache_control, patch_vary_headers
@@ -25,7 +26,7 @@ from apps.tenants.capabilities import (
     role_policy_selection,
 )
 
-from .audit import delete_record_context, record_activity
+from .audit import delete_record_context, move_record_context, record_activity
 from .analytics import analytics_summary
 from .models import (
     CmsRecordActivity,
@@ -61,6 +62,7 @@ from .permissions import (
     PublicReadOrResourceAction,
     TenantAdminAPIContentPermission,
     TenantContentPermission,
+    has_tenant_action,
     require_lifecycle_action,
     require_tenant_action,
 )
@@ -103,6 +105,68 @@ def enabled_module_contract(request, module_key):
     if module_key not in MODULE_CATALOG or not request.tenant.has_module(module_key):
         raise NotFound("This module is not enabled for the tenant.")
     return MODULE_APIS[module_key]
+
+
+class AdminActivityPagination(pagination.PageNumberPagination):
+    page_size = 30
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
+class AdminActivityView(APIView):
+    """Tenant-scoped, permission-aware audit history for the admin workspace."""
+
+    permission_classes = [TenantAdminAPIContentPermission]
+    throttle_classes = [TenantClientThrottle]
+
+    def get(self, request):
+        resource_paths = list(
+            CmsRecordActivity.objects.values_list("resource_path", flat=True).distinct()
+        )
+        allowed_paths = [
+            resource_path
+            for resource_path in resource_paths
+            if has_tenant_action(request, resource_path, "view")
+            and (
+                resource_path != "members"
+                or IsTenantAdmin().has_permission(request, self)
+            )
+        ]
+        queryset = CmsRecordActivity.objects.filter(resource_path__in=allowed_paths)
+
+        facets = {
+            "resource_paths": sorted(allowed_paths),
+            "events": sorted(
+                queryset.values_list("event", flat=True).distinct()
+            ),
+            "actors": sorted(
+                actor
+                for actor in queryset.exclude(actor_email="")
+                .values_list("actor_email", flat=True)
+                .distinct()
+            ),
+        }
+
+        search = str(request.query_params.get("search", "")).strip()
+        if search:
+            queryset = queryset.filter(
+                Q(resource_path__icontains=search)
+                | Q(record_slug__icontains=search)
+                | Q(event__icontains=search)
+                | Q(actor_email__icontains=search)
+            )
+        for field in ("resource_path", "event", "actor_email"):
+            value = str(request.query_params.get(field, "")).strip()
+            if value:
+                queryset = queryset.filter(**{field: value})
+
+        paginator = AdminActivityPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        response = paginator.get_paginated_response(
+            CmsRecordActivitySerializer(page, many=True).data
+        )
+        response.data["facets"] = facets
+        return response
 
 
 class AnalyticsSummaryView(APIView):
@@ -398,8 +462,18 @@ class TenantRolePolicyView(APIView):
         policies = role_permissions_from_selections(selections)
         with transaction.atomic(using=request.tenant_id):
             for role, permissions in policies.items():
-                TenantRole.objects.update_or_create(
+                role_policy, _ = TenantRole.objects.update_or_create(
                     name=role, defaults={"permissions": permissions}
+                )
+                record_activity(
+                    request,
+                    "members",
+                    role_policy,
+                    "permissions_updated",
+                    {
+                        "modules": selections.get(role, {}).get("modules", []),
+                        "actions": selections.get(role, {}).get("actions", []),
+                    },
                 )
         request.tenant.role_permissions = policies
         request.tenant.save(using="default", update_fields=["role_permissions", "updated_at"])
@@ -495,6 +569,7 @@ class AdminResourceBulkView(APIView):
             raise ValidationError({"slugs": "One or more selected records do not exist."})
         if action == "delete":
             for record in records:
+                record_activity(request, resource_path, record, "bulk_deleted")
                 delete_record_context(resource_path, record.slug)
             model.objects.filter(slug__in=slugs).delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
@@ -776,9 +851,24 @@ class TenantMemberViewSet(viewsets.ModelViewSet):
         enabled_module_contract(request, "user_management")
         return super().initial(request, *args, **kwargs)
 
+    def perform_create(self, serializer):
+        instance = serializer.save()
+        record_activity(self.request, "members", instance, "created")
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        changes = {
+            key: {"from": getattr(instance, key, None), "to": value}
+            for key, value in serializer.validated_data.items()
+            if getattr(instance, key, None) != value
+        }
+        instance = serializer.save()
+        record_activity(self.request, "members", instance, "updated", changes)
+
     def perform_destroy(self, instance):
         if instance.email.lower() == self.request.tenant.admin_email.lower():
             raise ValidationError("The primary tenant administrator cannot be removed.")
+        record_activity(self.request, "members", instance, "deleted")
         super().perform_destroy(instance)
 
 
@@ -945,16 +1035,33 @@ class TenantModelViewSet(viewsets.ModelViewSet):
         require_lifecycle_action(
             self.request, self.resource_path, serializer.validated_data
         )
-        serializer.save()
+        instance = serializer.save()
+        record_activity(self.request, self.resource_path, instance, "created")
 
     def perform_update(self, serializer):
+        instance = serializer.instance
+        old_identifier = str(getattr(instance, "slug", "") or instance.pk)
         require_lifecycle_action(
             self.request,
             self.resource_path,
             serializer.validated_data,
             serializer.instance,
         )
-        serializer.save()
+        changes = {
+            key: {"from": getattr(instance, key, None), "to": value}
+            for key, value in serializer.validated_data.items()
+            if getattr(instance, key, None) != value
+        }
+        instance = serializer.save()
+        new_identifier = str(getattr(instance, "slug", "") or instance.pk)
+        move_record_context(self.resource_path, old_identifier, new_identifier)
+        record_activity(self.request, self.resource_path, instance, "updated", changes)
+
+    def perform_destroy(self, instance):
+        identifier = str(getattr(instance, "slug", "") or instance.pk)
+        record_activity(self.request, self.resource_path, instance, "deleted")
+        delete_record_context(self.resource_path, identifier)
+        super().perform_destroy(instance)
 
 
 class PageViewSet(TenantModelViewSet):
