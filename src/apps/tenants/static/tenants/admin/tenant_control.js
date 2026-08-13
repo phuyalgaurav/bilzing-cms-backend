@@ -13,6 +13,53 @@
     }
 
     const colorIds = ["primary_color", "secondary_color", "accent_color", "background_color", "surface_color", "text_color", "muted_text_color", "border_color"];
+    const themeKeys = [
+      "brand_name", "primary_color", "secondary_color", "accent_color",
+      "background_color", "surface_color", "text_color", "muted_text_color",
+      "border_color", "brand_contrast_color", "danger_color", "font_family",
+      "heading_font_family", "border_radius", "sidebar_position", "sidebar_style",
+      "content_width", "density", "show_workspace_name", "show_breadcrumbs",
+      "show_sidebar_search", "default_sidebar_collapsed", "login_message", "support_url",
+    ];
+    const themeJson = document.getElementById("id_admin_theme_textarea");
+    const themeEditor = document.getElementById("id_admin_theme");
+    const themeSource = document.getElementById("id_theme_source");
+
+    function markThemeSource(source) {
+      if (themeSource) themeSource.value = source;
+    }
+
+    function readThemeJson() {
+      try {
+        return JSON.parse(themeJson?.value || "{}");
+      } catch (_) {
+        return {};
+      }
+    }
+
+    function writeVisualThemeToJson() {
+      if (!themeJson) return;
+      const theme = readThemeJson();
+      for (const key of themeKeys) {
+        const input = document.getElementById(`id_${key}`);
+        if (!input) continue;
+        theme[key] = input.type === "checkbox" ? input.checked : input.value;
+      }
+      themeJson.value = JSON.stringify(theme);
+    }
+
+    // django-json-widget writes its JSON into the hidden textarea. Capture
+    // editing events from its visible editor so direct JSON edits stay the
+    // authoritative source at submit time.
+    themeEditor?.addEventListener("input", () => markThemeSource("json"), true);
+    themeEditor?.addEventListener("change", () => markThemeSource("json"), true);
+    for (const key of themeKeys) {
+      document.getElementById(`id_${key}`)?.addEventListener("input", () => markThemeSource("visual"));
+      document.getElementById(`id_${key}`)?.addEventListener("change", () => markThemeSource("visual"));
+    }
+    form.addEventListener("submit", () => {
+      if (themeSource?.value !== "json") writeVisualThemeToJson();
+    });
     const preview = document.createElement("aside");
     preview.className = "tenant-theme-preview";
     preview.innerHTML = '<span class="tenant-preview-logo">A</span><span><strong>Admin preview</strong><small>Workspace navigation</small></span><button type="button">Primary action</button>';

@@ -61,6 +61,20 @@ def theme_color_field(label):
 
 
 class TenantSiteAdminForm(forms.ModelForm):
+    admin_theme = forms.JSONField(
+        required=False,
+        label="Theme JSON",
+        help_text=(
+            "The persisted tenant-admin theme object. Visual controls above edit "
+            "this JSON; edit it directly for supported extensions."
+        ),
+        widget=JSONEditorWidget(height="360px"),
+    )
+    theme_source = forms.CharField(
+        required=False,
+        initial="visual",
+        widget=forms.HiddenInput(),
+    )
     admin_password = forms.CharField(
         required=False,
         strip=False,
@@ -316,7 +330,13 @@ class TenantSiteAdminForm(forms.ModelForm):
         theme = cleaned_data.get("admin_theme")
         if isinstance(theme, dict):
             structured_keys = tuple(default_admin_theme())
-            if any(key in self.data for key in structured_keys):
+            # A direct JSON edit is an intentional advanced override. Otherwise
+            # the structured Django Admin controls write their values into the
+            # same JSON object on every save.
+            if (
+                cleaned_data.get("theme_source") != "json"
+                and any(key in self.data for key in structured_keys)
+            ):
                 for key in structured_keys:
                     if key in cleaned_data:
                         theme[key] = cleaned_data[key]
@@ -391,7 +411,7 @@ class TenantSiteAdminForm(forms.ModelForm):
         css = {"all": ("/static/tenants/admin/tenant_control.css?v=20260812-visual2",)}
         js = (
             "/static/tenants/admin/tenant_modules.js?v=20260812-visual2",
-            "/static/tenants/admin/tenant_control.js?v=20260812-visual2",
+            "/static/tenants/admin/tenant_control.js?v=20260813-theme-json",
         )
 
 
@@ -495,6 +515,20 @@ class TenantSiteAdmin(admin.ModelAdmin):
                     ("border_color", "danger_color"),
                     ("font_family", "heading_font_family"),
                     "border_radius",
+                ),
+                "description": (
+                    "These controls write directly into Theme JSON below. "
+                    "Use the JSON editor for supported advanced theme keys."
+                ),
+            },
+        ),
+        (
+            "Theme JSON",
+            {
+                "fields": ("admin_theme", "theme_source"),
+                "description": (
+                    "This is the saved runtime theme object delivered to the tenant "
+                    "admin through /api/v1/tenant-config/."
                 ),
             },
         ),
