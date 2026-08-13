@@ -69,7 +69,7 @@ in logs or commit it.
 | `R2_ACCESS_KEY_ID` | Required | Cloudflare R2 S3 access key. |
 | `R2_SECRET_ACCESS_KEY` | Required | R2 secret key. |
 | `R2_BUCKET_NAME` | Required | Media bucket. |
-| `R2_ENDPOINT_URL` | Required | Account-specific S3 endpoint. |
+| `R2_ENDPOINT_URL` | Required | Account-level S3 endpoint (`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`), without the bucket name. A trailing `/<bucket>` is normalized defensively. |
 | `R2_CUSTOM_DOMAIN` | Recommended | Public media hostname. |
 | `R2_QUERYSTRING_AUTH` | Optional | Whether generated file URLs are signed. |
 

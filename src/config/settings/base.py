@@ -6,6 +6,8 @@ from pathlib import Path
 import dj_database_url
 import environ
 
+from config.r2 import normalize_r2_endpoint
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 env = environ.Env(
@@ -228,8 +230,11 @@ DEFAULT_FROM_EMAIL = env(
 AWS_ACCESS_KEY_ID = env("R2_ACCESS_KEY_ID", default="")
 AWS_SECRET_ACCESS_KEY = env("R2_SECRET_ACCESS_KEY", default="")
 AWS_STORAGE_BUCKET_NAME = env("R2_BUCKET_NAME", default="")
-AWS_S3_ENDPOINT_URL = env("R2_ENDPOINT_URL", default="")
+AWS_S3_ENDPOINT_URL = normalize_r2_endpoint(
+    env("R2_ENDPOINT_URL", default=""), AWS_STORAGE_BUCKET_NAME
+)
 AWS_S3_CUSTOM_DOMAIN = env("R2_CUSTOM_DOMAIN", default="")
+AWS_S3_REGION_NAME = "auto"
 AWS_DEFAULT_ACL = None
 AWS_QUERYSTRING_AUTH = env.bool("R2_QUERYSTRING_AUTH", default=False)
 AWS_S3_FILE_OVERWRITE = False
