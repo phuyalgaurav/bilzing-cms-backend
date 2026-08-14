@@ -18,7 +18,7 @@ ROLE_RANK = {
 
 CONTENT_RESOURCES = {
     "pages", "posts", "navigations", "media", "authors", "categories",
-    "team-members", "departments", "services", "service-categories",
+    "team-members", "departments", "job-postings", "services", "service-categories",
     "products", "product-categories", "variants", "offers", "documents",
     "albums", "gallery-items", "projects", "locations", "faqs",
     "faq-categories", "menu-sections", "menu-items", "properties",

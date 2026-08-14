@@ -27,7 +27,7 @@ The four base modules are always enabled: `website_pages`, `media_library`,
 | `analytics` | Event capture and reports | `events`, `reports` | — | `events` |
 | `notifications` | Templates and subscribers | `templates`, `subscriptions` | — | `subscriptions` |
 | `blog` | News content taxonomy | `posts`, `authors`, `categories` | all | — |
-| `team_management` | People and departments | `team-members`, `departments` | both | — |
+| `team_management` | People, departments, and hiring | `team-members`, `departments`, `job-postings` | all | — |
 | `service_catalog` | Services, categories, price, duration | `services`, `service-categories` | both | — |
 | `product_catalog` | Products, categories, variants | `products`, `product-categories`, `variants` | all | — |
 | `inventory` | Stock, suppliers, warehouses, movements | `stock-items`, `suppliers`, `warehouses` | — | — |

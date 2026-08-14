@@ -5,12 +5,14 @@ from uuid import uuid4
 from rest_framework import filters, mixins, pagination, viewsets
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
+from django.db import models
+from django.utils import timezone
 from django.utils.cache import patch_cache_control, patch_vary_headers
 from apps.tenants.capabilities import public_request_allowed
 
 from .audit import delete_record_context, move_record_context, record_activity
-from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
-from .resource_serializers import (BusinessProfileSerializer, SocialLinksSerializer, FormsSerializer, InquiriesSerializer, SeoSettingsSerializer, RedirectsSerializer, SchemaSerializer, AnalyticsEventsSerializer, ReportsSerializer, TemplatesSerializer, NotificationSubscriptionsSerializer, AuthorsSerializer, CategoriesSerializer, TeamMembersSerializer, DepartmentsSerializer, ServicesSerializer, ServiceCategoriesSerializer, ProductsSerializer, ProductCategoriesSerializer, VariantsSerializer, StockItemsSerializer, SuppliersSerializer, WarehousesSerializer, OrdersSerializer, PaymentMethodsSerializer, PaymentRequestsSerializer, DeliveryZonesSerializer, DeliveriesSerializer, AvailabilitySerializer, AppointmentsSerializer, CustomersSerializer, ReviewsSerializer, OffersSerializer, MembershipPlansSerializer, MembershipsSerializer, DocumentsSerializer, AlbumsSerializer, GalleryItemsSerializer, ProjectsSerializer, LocationsSerializer, LeadsSerializer, PipelinesSerializer, QuoteRequestsSerializer, QuotationsSerializer, InvoicesSerializer, SubscriptionPlansSerializer, RecurringSubscriptionsSerializer, EventsSerializer, RegistrationsSerializer, FaqsSerializer, FaqCategoriesSerializer, PatientsSerializer, TreatmentsSerializer, RoomsSerializer, RoomTypesSerializer, ProgramsSerializer, ApplicationsSerializer, StudentsSerializer, ClassesSerializer, CasesSerializer, MenuSectionsSerializer, MenuItemsSerializer, PropertiesSerializer, PropertyInquiriesSerializer)
+from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, JobPostings, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
+from .resource_serializers import (BusinessProfileSerializer, SocialLinksSerializer, FormsSerializer, InquiriesSerializer, SeoSettingsSerializer, RedirectsSerializer, SchemaSerializer, AnalyticsEventsSerializer, ReportsSerializer, TemplatesSerializer, NotificationSubscriptionsSerializer, AuthorsSerializer, CategoriesSerializer, TeamMembersSerializer, DepartmentsSerializer, JobPostingsSerializer, ServicesSerializer, ServiceCategoriesSerializer, ProductsSerializer, ProductCategoriesSerializer, VariantsSerializer, StockItemsSerializer, SuppliersSerializer, WarehousesSerializer, OrdersSerializer, PaymentMethodsSerializer, PaymentRequestsSerializer, DeliveryZonesSerializer, DeliveriesSerializer, AvailabilitySerializer, AppointmentsSerializer, CustomersSerializer, ReviewsSerializer, OffersSerializer, MembershipPlansSerializer, MembershipsSerializer, DocumentsSerializer, AlbumsSerializer, GalleryItemsSerializer, ProjectsSerializer, LocationsSerializer, LeadsSerializer, PipelinesSerializer, QuoteRequestsSerializer, QuotationsSerializer, InvoicesSerializer, SubscriptionPlansSerializer, RecurringSubscriptionsSerializer, EventsSerializer, RegistrationsSerializer, FaqsSerializer, FaqCategoriesSerializer, PatientsSerializer, TreatmentsSerializer, RoomsSerializer, RoomTypesSerializer, ProgramsSerializer, ApplicationsSerializer, StudentsSerializer, ClassesSerializer, CasesSerializer, MenuSectionsSerializer, MenuItemsSerializer, PropertiesSerializer, PropertyInquiriesSerializer)
 from .permissions import (
     HasResourceAction,
     TenantAdminAPIContentPermission,
@@ -379,6 +381,28 @@ class DepartmentsPublicViewSet(PublicResourceViewSet):
     resource_type = 'departments'
     queryset = Departments.objects.all()
     serializer_class = DepartmentsSerializer
+
+class JobPostingsViewSet(AdminResourceViewSet):
+    required_module = 'team_management'
+    resource_type = 'job-postings'
+    queryset = JobPostings.objects.all()
+    serializer_class = JobPostingsSerializer
+
+class JobPostingsPublicViewSet(PublicResourceViewSet):
+    required_module = 'team_management'
+    resource_type = 'job-postings'
+    queryset = JobPostings.objects.all()
+    serializer_class = JobPostingsSerializer
+
+    def get_queryset(self):
+        today = timezone.localdate()
+        return (
+            super()
+            .get_queryset()
+            .filter(operational_status="open")
+            .filter(models.Q(opens_at__isnull=True) | models.Q(opens_at__lte=today))
+            .filter(models.Q(closes_at__isnull=True) | models.Q(closes_at__gte=today))
+        )
 
 class ServicesViewSet(AdminResourceViewSet):
     required_module = 'service_catalog'
@@ -984,6 +1008,7 @@ RESOURCE_VIEWSETS = {
     ('blog', 'categories'): (CategoriesViewSet, CategoriesPublicViewSet),
     ('team_management', 'team-members'): (TeamMembersViewSet, TeamMembersPublicViewSet),
     ('team_management', 'departments'): (DepartmentsViewSet, DepartmentsPublicViewSet),
+    ('team_management', 'job-postings'): (JobPostingsViewSet, JobPostingsPublicViewSet),
     ('service_catalog', 'services'): (ServicesViewSet, ServicesPublicViewSet),
     ('service_catalog', 'service-categories'): (ServiceCategoriesViewSet, ServiceCategoriesPublicViewSet),
     ('product_catalog', 'products'): (ProductsViewSet, ProductsPublicViewSet),

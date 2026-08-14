@@ -40,7 +40,7 @@ MODULE_CATALOG = {
     ),
     "notifications": ("Notifications", "Email, SMS, reminders, alerts and templates"),
     "blog": ("Blog and news", "Posts, authors, categories, tags and scheduling"),
-    "team_management": ("Team", "Staff profiles, departments, bios and availability"),
+    "team_management": ("Team", "Staff profiles, departments, availability and job postings"),
     "service_catalog": (
         "Services",
         "Service categories, pricing, duration and availability",
