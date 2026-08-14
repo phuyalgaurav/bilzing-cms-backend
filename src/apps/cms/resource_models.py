@@ -264,6 +264,16 @@ class Departments(ResourceTenantModel):
 
 
 class JobPostings(ResourceTenantModel):
+    position_title = models.CharField(
+        max_length=255,
+        verbose_name="Job title",
+        help_text="The role applicants will see, for example Bakery Manager.",
+    )
+    image = models.URLField(
+        blank=True,
+        verbose_name="Job photo",
+        help_text="Choose a bakery or team photo from the media library.",
+    )
     department = models.ForeignKey(
         "cms.Departments",
         null=True,
