@@ -857,6 +857,22 @@ class BrevoEmailServiceTests(SimpleTestCase):
         connection.close.assert_called_once_with()
 
     @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
+        EMAIL_HOST_USER="brevo-user",
+        EMAIL_HOST_PASSWORD="brevo-key",
+        EMAIL_USE_TLS=True,
+        DEFAULT_FROM_EMAIL="Bilzing CMS <cms@bilzing.com>",
+    )
+    @patch("apps.tenants.management.commands.check_brevo_delivery.get_connection")
+    def test_brevo_readiness_check_can_allow_network_timeout(self, get_connection):
+        connection = get_connection.return_value
+        connection.open.side_effect = TimeoutError("timed out")
+
+        call_command("check_brevo_delivery", allow_timeout=True)
+
+        connection.close.assert_called_once_with()
+
+    @override_settings(
         EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend",
     )
     def test_brevo_readiness_check_rejects_console_backend(self):
