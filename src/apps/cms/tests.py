@@ -325,7 +325,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertIsNone(inquiry["line_items"])
         self.assertEqual(
             inquiry["public_create_fields"],
-            ["email", "message", "name", "phone", "source"],
+            ["email", "message", "name", "phone", "reference_image", "source"],
         )
         self.assertNotIn("assigned_to", {field["key"] for field in inquiry["fields"]})
         self.assertNotIn(
