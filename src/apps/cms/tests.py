@@ -461,6 +461,8 @@ class TenantIsolationAPITests(TransactionTestCase):
             {
                 "title": "Pastry chef",
                 "slug": "pastry-chef",
+                "position_title": "Pastry chef",
+                "image": "https://media.example.com/jobs/pastry-chef.jpg",
                 "summary": "Lead the pastry section.",
                 "location": "Birtamod",
                 "employment_type": "full_time",
@@ -481,6 +483,7 @@ class TenantIsolationAPITests(TransactionTestCase):
             {
                 "title": "Barista",
                 "slug": "barista",
+                "position_title": "Barista",
                 "operational_status": "closed",
                 "status": "published",
             },
@@ -494,6 +497,11 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 200, response.json())
         self.assertEqual([role["slug"] for role in response.json()], ["pastry-chef"])
+        self.assertEqual(response.json()[0]["position_title"], "Pastry chef")
+        self.assertEqual(
+            response.json()[0]["image"],
+            "https://media.example.com/jobs/pastry-chef.jpg",
+        )
         self.assertNotIn("application_email", response.json()[0])
 
         directory = self.client.get("/api/v1/admin/modules/", **headers)
