@@ -518,7 +518,7 @@ CANONICAL_RESOURCE_PATHS = {
 
 
 PUBLIC_CREATE_FIELDS = {
-    ("contact_management", "inquiries"): {"name", "email", "phone", "message", "source"},
+    ("contact_management", "inquiries"): {"name", "email", "phone", "message", "source", "reference_image"},
     ("analytics", "events"): {
         "client_event_id", "event_name", "occurred_at", "source", "metadata",
         "session_id", "path", "page_title", "landing_page", "referrer",
