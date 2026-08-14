@@ -9,7 +9,7 @@ from datetime import timedelta
 from uuid import uuid4
 from rest_framework import serializers
 
-from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
+from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, JobPostings, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
 from .resource_models import (
     AttendanceRecords,
     DocumentVersions,
@@ -222,6 +222,12 @@ class TeamMembersSerializer(ResourceSerializerMixin, serializers.ModelSerializer
 class DepartmentsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
         model = Departments
+        fields = "__all__"
+        read_only_fields = ("id", "created_at", "updated_at")
+
+class JobPostingsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    class Meta:
+        model = JobPostings
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
 
@@ -539,6 +545,7 @@ RESOURCE_SERIALIZERS = {
     ('blog', 'categories'): CategoriesSerializer,
     ('team_management', 'team-members'): TeamMembersSerializer,
     ('team_management', 'departments'): DepartmentsSerializer,
+    ('team_management', 'job-postings'): JobPostingsSerializer,
     ('service_catalog', 'services'): ServicesSerializer,
     ('service_catalog', 'service-categories'): ServiceCategoriesSerializer,
     ('product_catalog', 'products'): ProductsSerializer,

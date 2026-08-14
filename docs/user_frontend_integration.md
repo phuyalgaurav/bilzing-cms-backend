@@ -235,6 +235,16 @@ Add bot protection, consent, and retention appropriate to the use case. Never
 send card data, medical history, privileged legal details, or account secrets
 through generic public forms.
 
+### Careers and job postings
+
+When `team_management/job-postings` is advertised with `public_read: true`, read
+published vacancies from `/api/v1/job-postings/`. The endpoint only returns
+roles whose operational status is `open` and whose optional opening/closing
+dates include today. Application contact email remains admin-only. Use a
+separately discovered public intake resource, such as
+`contact_management/inquiries`, for applications instead of accepting or
+storing submissions through the public job-posting endpoint.
+
 ## 7. Maps and directions
 
 Published locations are read from `/api/v1/locations/`. Each may include:

@@ -448,6 +448,63 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(set(location["directions_links"]), {"google", "apple"})
 
+    def test_team_job_postings_are_managed_and_only_open_roles_are_public(self):
+        self.enable_modules("team_management")
+        token = self.tenant_token()
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        today = timezone.localdate()
+        open_role = self.client.post(
+            "/api/v1/admin/job-postings/",
+            {
+                "title": "Pastry chef",
+                "slug": "pastry-chef",
+                "summary": "Lead the pastry section.",
+                "location": "Birtamod",
+                "employment_type": "full_time",
+                "workplace_type": "onsite",
+                "requirements": ["Bakery experience"],
+                "application_email": "jobs@example.com",
+                "opens_at": str(today - timedelta(days=1)),
+                "closes_at": str(today + timedelta(days=7)),
+                "operational_status": "open",
+                "status": "published",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(open_role.status_code, 201, open_role.json())
+        closed_role = self.client.post(
+            "/api/v1/admin/job-postings/",
+            {
+                "title": "Barista",
+                "slug": "barista",
+                "operational_status": "closed",
+                "status": "published",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(closed_role.status_code, 201, closed_role.json())
+
+        response = self.client.get(
+            "/api/v1/job-postings/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(response.status_code, 200, response.json())
+        self.assertEqual([role["slug"] for role in response.json()], ["pastry-chef"])
+        self.assertNotIn("application_email", response.json()[0])
+
+        directory = self.client.get("/api/v1/admin/modules/", **headers)
+        team = next(module for module in directory.json() if module["key"] == "team_management")
+        posting = next(resource for resource in team["resources"] if resource["key"] == "job-postings")
+        self.assertEqual(posting["admin_endpoint"], "/api/v1/admin/job-postings/")
+        self.assertEqual(
+            [state["value"] for state in posting["workflow"]],
+            ["open", "paused", "closed", "filled"],
+        )
+
     def test_location_coordinates_must_be_complete_and_in_range(self):
         self.enable_modules("location_management")
         token = self.tenant_token()
@@ -526,7 +583,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.json()[0]["slug"], "private-consulting")
 
     def test_canonical_module_endpoints_are_stable_and_tenant_scoped(self):
-        self.assertEqual(len(CANONICAL_RESOURCE_PATHS), 64)
+        self.assertEqual(len(CANONICAL_RESOURCE_PATHS), 65)
         token = self.tenant_token()
 
         response = self.client.get(

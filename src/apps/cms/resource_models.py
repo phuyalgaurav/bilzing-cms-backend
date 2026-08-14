@@ -263,6 +263,61 @@ class Departments(ResourceTenantModel):
         verbose_name_plural = "departmentss"
 
 
+class JobPostings(ResourceTenantModel):
+    department = models.ForeignKey(
+        "cms.Departments",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="job_postings",
+    )
+    summary = models.TextField(blank=True)
+    location = models.CharField(max_length=255, blank=True)
+    employment_type = models.CharField(
+        max_length=32,
+        choices=[
+            ("full_time", "Full time"),
+            ("part_time", "Part time"),
+            ("contract", "Contract"),
+            ("temporary", "Temporary"),
+            ("internship", "Internship"),
+        ],
+        default="full_time",
+    )
+    workplace_type = models.CharField(
+        max_length=16,
+        choices=[
+            ("onsite", "On-site"),
+            ("hybrid", "Hybrid"),
+            ("remote", "Remote"),
+        ],
+        default="onsite",
+    )
+    responsibilities = models.JSONField(default=list, blank=True)
+    requirements = models.JSONField(default=list, blank=True)
+    compensation = models.CharField(max_length=255, blank=True)
+    application_url = models.URLField(blank=True)
+    application_email = models.EmailField(blank=True)
+    application_instructions = models.TextField(blank=True)
+    opens_at = models.DateField(null=True, blank=True)
+    closes_at = models.DateField(null=True, blank=True)
+    operational_status = models.CharField(
+        max_length=16,
+        choices=[
+            ("open", "Open"),
+            ("paused", "Paused"),
+            ("closed", "Closed"),
+            ("filled", "Filled"),
+        ],
+        default="open",
+    )
+
+    class Meta:
+        db_table = "cms_job_postings"
+        verbose_name = "job posting"
+        verbose_name_plural = "job postings"
+
+
 class Services(ResourceTenantModel):
     category = models.ForeignKey("cms.ServiceCategories", null=True, blank=True, on_delete=models.SET_NULL, related_name="services")
     duration_minutes = models.PositiveIntegerField(null=True, blank=True)
@@ -1203,6 +1258,7 @@ RESOURCE_MODELS = {
     ('blog', 'categories'): Categories,
     ('team_management', 'team-members'): TeamMembers,
     ('team_management', 'departments'): Departments,
+    ('team_management', 'job-postings'): JobPostings,
     ('service_catalog', 'services'): Services,
     ('service_catalog', 'service-categories'): ServiceCategories,
     ('product_catalog', 'products'): Products,
