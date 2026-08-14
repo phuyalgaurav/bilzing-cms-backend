@@ -1425,6 +1425,34 @@ class TenantIsolationAPITests(TransactionTestCase):
                 resource_model("contact_management", "inquiries").objects.exists()
             )
 
+    def test_public_inquiry_accepts_reference_image_for_admin(self):
+        image = SimpleUploadedFile(
+            "cake-reference.gif",
+            (
+                b"GIF87a\x01\x00\x01\x00\x80\x01\x00\x00\x00\x00"
+                b"\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00"
+                b"\x02\x02D\x01\x00;"
+            ),
+            content_type="image/gif",
+        )
+        response = self.client.post(
+            "/api/v1/inquiries/",
+            {
+                "name": "Cake customer",
+                "phone": "9800000000",
+                "message": "Please use this design.",
+                "source": "website-custom-cake",
+                "reference_image": image,
+            },
+            format="multipart",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+
+        self.assertEqual(response.status_code, 201, response.json())
+        with tenant_context(self.tenant_key):
+            inquiry = resource_model("contact_management", "inquiries").objects.get()
+            self.assertTrue(inquiry.reference_image.name.startswith("inquiries/"))
+
     def test_public_responses_hide_internal_commerce_configuration(self):
         self.enable_modules("product_catalog", "payments")
         with tenant_context(self.tenant_key):

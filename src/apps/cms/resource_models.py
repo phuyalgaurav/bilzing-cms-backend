@@ -75,6 +75,11 @@ class Inquiries(ResourceTenantModel):
     email = models.EmailField(max_length=254, blank=True, null=True)
     phone = models.CharField(max_length=255, blank=True, null=True)
     message = models.TextField(blank=True, null=True)
+    reference_image = models.ImageField(
+        upload_to="inquiries/%Y/%m/",
+        blank=True,
+        help_text="Optional customer reference image for cake, design, or service enquiries.",
+    )
     operational_status = models.CharField(max_length=255, choices=[('new', 'New'), ('in_progress', 'In Progress'), ('resolved', 'Resolved'), ('closed', 'Closed')], blank=True, null=True)
 
     class Meta:
