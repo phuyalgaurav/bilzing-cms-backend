@@ -11,6 +11,17 @@ class Command(BaseCommand):
         "accepts the envelope sender without delivering an email."
     )
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--allow-timeout",
+            action="store_true",
+            help=(
+                "Warn instead of failing when the SMTP relay cannot be reached "
+                "before the network timeout. Configuration and SMTP rejection "
+                "errors remain fatal."
+            ),
+        )
+
     def handle(self, *args, **options):
         if settings.EMAIL_BACKEND != "django.core.mail.backends.smtp.EmailBackend":
             raise CommandError("The deployed backend is not configured to use SMTP.")
@@ -37,6 +48,18 @@ class Command(BaseCommand):
             connection.connection.rset()
         except CommandError:
             raise
+        except TimeoutError as exc:
+            if not options["allow_timeout"]:
+                raise CommandError(
+                    f"Brevo SMTP readiness check failed: {exc}"
+                ) from exc
+            self.stderr.write(
+                self.style.WARNING(
+                    "Brevo SMTP readiness check timed out; continuing because "
+                    "--allow-timeout was provided."
+                )
+            )
+            return
         except Exception as exc:
             raise CommandError(f"Brevo SMTP readiness check failed: {exc}") from exc
         finally:

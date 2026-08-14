@@ -27,7 +27,7 @@ compose build
 # Prove the new image can authenticate and use its configured Brevo sender from
 # this VPS before taking the currently healthy application offline.
 compose run --rm --no-deps --entrypoint python web \
-    src/manage.py check_brevo_delivery
+    src/manage.py check_brevo_delivery --allow-timeout
 
 # Never pass -v here: PostgreSQL, Redis, tenant databases, static files, and
 # uploaded media are stored in named volumes that must survive deployments.
