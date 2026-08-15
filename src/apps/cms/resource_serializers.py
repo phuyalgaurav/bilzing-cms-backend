@@ -622,6 +622,23 @@ def _line_totals(lines, include_tax=True):
     return subtotal, tax
 
 
+def _public_order_items_subtotal(items):
+    """Calculate the display total for a validated public order basket."""
+    if not isinstance(items, list):
+        return Decimal("0")
+    subtotal = Decimal("0")
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            price = Decimal(str(item.get("price") or 0))
+            quantity = max(1, int(item.get("quantity") or 1))
+        except (ArithmeticError, TypeError, ValueError):
+            continue
+        subtotal += price * quantity
+    return subtotal
+
+
 class InvoiceLinesSerializer(serializers.ModelSerializer):
     class Meta:
         model = InvoiceLines
@@ -717,11 +734,16 @@ class OrdersSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
 
     def create(self, validated_data):
         lines = validated_data.pop("line_items", [])
+        validated_data.setdefault("operational_status", "draft")
         if lines:
             subtotal, tax = _line_totals(lines)
             validated_data["subtotal"] = subtotal
             validated_data["tax_amount"] = tax
             validated_data["amount"] = subtotal + tax + validated_data.get("shipping_amount", Decimal("0"))
+        elif "items" in validated_data:
+            subtotal = _public_order_items_subtotal(validated_data["items"])
+            validated_data["subtotal"] = subtotal
+            validated_data["amount"] = subtotal + validated_data.get("shipping_amount", Decimal("0"))
         with transaction.atomic():
             order = super().create(validated_data)
             OrderLines.objects.bulk_create(
@@ -737,6 +759,12 @@ class OrdersSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
             validated_data["tax_amount"] = tax
             validated_data["amount"] = (
                 subtotal + tax + validated_data.get("shipping_amount", instance.shipping_amount)
+            )
+        elif "items" in validated_data:
+            subtotal = _public_order_items_subtotal(validated_data["items"])
+            validated_data["subtotal"] = subtotal
+            validated_data["amount"] = (
+                subtotal + validated_data.get("shipping_amount", instance.shipping_amount)
             )
         with transaction.atomic():
             instance = super().update(instance, validated_data)

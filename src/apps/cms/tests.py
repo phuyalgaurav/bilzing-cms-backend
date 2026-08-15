@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 from typing import ClassVar
 from unittest.mock import patch
 
@@ -1144,6 +1145,41 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()[0]["visibility"], "private")
         self.assertEqual(response.json()[0]["status"], "draft")
+
+    def test_public_order_is_ready_for_admin_fulfillment(self):
+        self.enable_modules("orders")
+        response = self.client.post(
+            "/api/v1/orders/",
+            {
+                "customer": "Gaurav — 9800000000",
+                "items": [
+                    {
+                        "id": 1,
+                        "name": "Chocolate Doughnut",
+                        "price": "120",
+                        "quantity": 2,
+                    },
+                    {
+                        "id": 2,
+                        "name": "Coffee",
+                        "price": "180",
+                        "quantity": 1,
+                    },
+                ],
+                "shipping_address": "Pickup branch: Birtamod",
+            },
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(response.status_code, 201, response.json())
+
+        with tenant_context(self.tenant_key):
+            order = resource_model("orders", "orders").objects.get(
+                pk=response.json()["id"]
+            )
+            self.assertEqual(order.operational_status, "draft")
+            self.assertEqual(order.subtotal, Decimal("420.00"))
+            self.assertEqual(order.amount, Decimal("420.00"))
 
     def test_analytics_ingestion_and_crm_summary_are_tenant_scoped(self):
         common = {
