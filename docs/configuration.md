@@ -36,6 +36,7 @@ and `env/.env.test.example` for tests. Never place server secrets in
 | --- | --- | --- |
 | `ADMIN_PANEL_DEPLOYMENT_MODE` | All | `local` or `vercel`. |
 | `ADMIN_PANEL_INTERNAL_API_URL` | All | Server-only API URL injected as `CMS_API_INTERNAL_URL`; use `http://web:8000` inside local Docker and leave blank when public URL is correct. |
+| `ADMIN_PANEL_DEFAULT_DOMAIN` | Vercel | Fallback zone for admin deployments, default `bilzing.com`. Bare or external tenant domains deploy as `admin.<tenant-key>.bilzing.com`. |
 | `ADMIN_PANEL_TEMPLATE_DIR` | Local | Mounted canonical admin source inside the worker. |
 | `ADMIN_PANEL_DEPLOYMENTS_DIR` | Local | Disposable tenant-admin copies. |
 | `ADMIN_PANEL_LOCAL_HOST` | Local | Host stored in local deployment URLs. |

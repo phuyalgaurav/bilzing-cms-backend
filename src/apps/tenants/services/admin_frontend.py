@@ -12,15 +12,41 @@ class AdminFrontendConfigurationError(RuntimeError):
     pass
 
 
-def admin_domain_for(site_domain):
-    """Return the dedicated hostname used by a tenant's CMS admin frontend."""
+def admin_domain_for(site_domain, tenant_key):
+    """Return a Cloudflare-managed hostname for a tenant CMS admin frontend.
+
+    Tenant records created before domain validation can contain a bare tenant
+    key (for example ``ankit-sports``) or a custom hostname outside our
+    Cloudflare zone.  Neither can be provisioned by the managed DNS workflow,
+    so use the Bilzing hostname as a safe, deterministic fallback.
+    """
 
     domain = str(site_domain or "").lower().strip().strip(".")
-    if not domain:
-        raise AdminFrontendConfigurationError(
-            "A tenant domain is required to create an admin deployment"
+    tenant_key = str(tenant_key or "").lower().strip().strip(".")
+    default_domain = (
+        str(
+            getattr(settings, "ADMIN_PANEL_DEFAULT_DOMAIN", "bilzing.com")
+            or "bilzing.com"
         )
-    return domain if domain.startswith("admin.") else f"admin.{domain}"
+        .lower()
+        .strip()
+        .strip(".")
+    )
+    managed_zone = (
+        str(getattr(settings, "CLOUDFLARE_ZONE_NAME", "") or default_domain)
+        .lower()
+        .strip()
+        .strip(".")
+    )
+
+    if not tenant_key:
+        raise AdminFrontendConfigurationError(
+            "A tenant key is required to create an admin deployment"
+        )
+
+    if domain == managed_zone or domain.endswith(f".{managed_zone}"):
+        return domain if domain.startswith("admin.") else f"admin.{domain}"
+    return f"admin.{tenant_key}.{managed_zone}"
 
 
 def deploy_tenant_admin(tenant):
@@ -44,7 +70,7 @@ def deploy_tenant_admin(tenant):
             tenant.admin_theme,
             tenant.module_preset,
             tenant.enabled_modules,
-            admin_domain_for(tenant.domain),
+            admin_domain_for(tenant.domain, tenant.tenant_key),
         )
     else:
         raise AdminFrontendConfigurationError(
@@ -62,7 +88,9 @@ def delete_tenant_admin(tenant):
         return delete_tenant_admin_locally(tenant.tenant_key)
     if provider != "vercel":
         raise AdminFrontendConfigurationError("Unknown admin deployment provider")
-    domain = tenant.admin_deployment_domain or admin_domain_for(tenant.domain)
+    domain = tenant.admin_deployment_domain or admin_domain_for(
+        tenant.domain, tenant.tenant_key
+    )
     return delete_tenant_admin_from_vercel(tenant.tenant_key, domain)
 
 

@@ -415,12 +415,25 @@ class VercelServiceTests(SimpleTestCase):
         from .services.admin_frontend import admin_domain_for
 
         self.assertEqual(
-            admin_domain_for("ganapati-bakers.bilzing.com"),
+            admin_domain_for("ganapati-bakers.bilzing.com", "ganapati-bakers"),
             "admin.ganapati-bakers.bilzing.com",
         )
         self.assertEqual(
-            admin_domain_for("admin.ganapati-bakers.bilzing.com"),
+            admin_domain_for("admin.ganapati-bakers.bilzing.com", "ganapati-bakers"),
             "admin.ganapati-bakers.bilzing.com",
+        )
+
+    @override_settings(CLOUDFLARE_ZONE_NAME="bilzing.com")
+    def test_admin_domain_falls_back_to_bilzing_for_bare_or_external_domains(self):
+        from .services.admin_frontend import admin_domain_for
+
+        self.assertEqual(
+            admin_domain_for("ankit-sports", "ankit-sports"),
+            "admin.ankit-sports.bilzing.com",
+        )
+        self.assertEqual(
+            admin_domain_for("ankit-sports.example.com", "ankit-sports"),
+            "admin.ankit-sports.bilzing.com",
         )
 
     @override_settings(ADMIN_PANEL_DEPLOYMENT_MODE="vercel")
@@ -446,6 +459,31 @@ class VercelServiceTests(SimpleTestCase):
         self.assertEqual(
             deploy.call_args.args[-1],
             "admin.ganapati-bakers.bilzing.com",
+        )
+
+    @override_settings(
+        ADMIN_PANEL_DEPLOYMENT_MODE="vercel", CLOUDFLARE_ZONE_NAME="bilzing.com"
+    )
+    @patch("apps.tenants.services.admin_frontend.deploy_tenant_admin_to_vercel")
+    def test_deployment_uses_bilzing_fallback_for_a_bare_tenant_domain(self, deploy):
+        from .services.admin_frontend import deploy_tenant_admin
+
+        deploy.return_value = {
+            "url": "https://admin.ankit-sports.bilzing.com",
+            "domain": "admin.ankit-sports.bilzing.com",
+        }
+        tenant = Mock(
+            tenant_key="ankit-sports",
+            domain="ankit-sports",
+            admin_theme={},
+            module_preset="retail",
+            enabled_modules=BASE_MODULES,
+        )
+
+        deploy_tenant_admin(tenant)
+
+        self.assertEqual(
+            deploy.call_args.args[-1], "admin.ankit-sports.bilzing.com"
         )
 
     @patch("apps.tenants.services.admin_frontend.delete_tenant_admin_from_vercel")
