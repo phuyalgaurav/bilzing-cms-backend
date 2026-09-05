@@ -8,7 +8,7 @@ tenant. It powers two clients:
 - customer-facing websites and applications using the public REST API.
 
 The Django admin is the platform control plane. It creates tenants, selects
-modules, creates the first administrator, and manages tenant-admin deployments.
+modules, creates the first administrator, and manages verified tenant domains.
 Daily content and business operations belong in the tenant admin frontend.
 
 ## Start here
@@ -18,7 +18,8 @@ Daily content and business operations belong in the tenant admin frontend.
 | Run locally or execute tests | [Getting started](docs/getting_started.md) |
 | Understand the system | [Architecture](docs/architecture.md) |
 | Configure environments | [Configuration](docs/configuration.md) |
-| Create, deploy, redeploy, or delete tenants | [Tenant lifecycle](docs/tenant_lifecycle.md) |
+| Create, configure, or delete tenants | [Tenant lifecycle](docs/tenant_lifecycle.md) |
+| Connect the shared admin and consumer sites | [Shared runtimes](docs/shared_runtime_frontends.md) |
 | Use the tenant admin | [Tenant admin guide](docs/admin_guide.md) |
 | Understand every module | [Module reference](docs/modules.md) |
 | Integrate a consumer frontend | [Consumer frontend guide](docs/user_frontend_integration.md) |
@@ -63,13 +64,14 @@ docker compose -f test.yml run --rm test python src/manage.py makemigrations --c
 
 ```bash
 cp .env.example .env
-docker compose -f prod.yml up --build -d
+./compose/production/deploy.sh
 docker compose -f prod.yml exec web python src/manage.py createsuperuser
 ```
 
 Production requires PostgreSQL, Redis, persistent tenant storage, TLS, Brevo
-SMTP, Cloudflare R2, and—when automatic tenant-admin deployment is enabled—
-Vercel and Cloudflare DNS credentials. Replace every placeholder before
+SMTP and Cloudflare R2. Admin and consumer frontends are deployed separately
+on Vercel; tenant creation does not require Vercel or Cloudflare DNS credentials.
+Replace every placeholder before
 starting. Never commit `.env`, tenant databases, media credentials, TLS keys,
 deployment keys, or database dumps.
 

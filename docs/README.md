@@ -10,7 +10,6 @@ features and field contracts.
 2. [Architecture](architecture.md)
 3. [Configuration](configuration.md)
 4. [Tenant lifecycle](tenant_lifecycle.md)
-5. [Operator command reference](usage.md)
 6. [Deployment and CI/CD](deployment.md)
 7. [Email delivery](email.md)
 8. [Nginx reverse proxy](nginx_reverse_proxy.md)
@@ -19,7 +18,7 @@ features and field contracts.
 
 ## Tenant-admin developers and users
 
-1. [Canonical admin frontend contract](admin_frontend_template.md)
+1. [Shared admin and consumer runtime contract](shared_runtime_frontends.md)
 2. [Tenant admin user guide](admin_guide.md)
 3. [Roles and action permissions](rbac.md)
 4. [Module and workflow reference](modules.md)

@@ -2247,8 +2247,22 @@ class TenantIsolationAPITests(TransactionTestCase):
                 )
             ),
             {
+                ("custom.example", TenantDomain.CUSTOM, True),
                 ("shop.customer.example", TenantDomain.CUSTOM, True),
                 ("test-tenant.demo.bilzing.test", TenantDomain.DEMO, True),
                 ("test-tenant.admin.bilzing.test", TenantDomain.ADMIN, True),
             },
+        )
+        self.assertEqual(
+            list(
+                TenantDomain.objects.filter(
+                    tenant=self.tenant, kind=TenantDomain.CUSTOM, is_primary=True
+                ).values_list("hostname", flat=True)
+            ),
+            ["shop.customer.example"],
+        )
+        domain_count = TenantDomain.objects.filter(tenant=self.tenant).count()
+        self.assertEqual(provision_tenant_task.run(self.tenant.pk), result)
+        self.assertEqual(
+            TenantDomain.objects.filter(tenant=self.tenant).count(), domain_count
         )
