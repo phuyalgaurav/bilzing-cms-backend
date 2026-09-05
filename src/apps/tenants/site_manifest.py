@@ -9,6 +9,7 @@ from apps.cms.public_site import public_site_feature_payloads
 from .context import tenant_context
 from .databases import register_tenant_database
 from .models import TenantDomain
+from .theme import normalized_site_theme
 
 
 def _path_for_page(page):
@@ -83,7 +84,15 @@ def _navigation_with_feature_pages(navigation, features, layout):
         item.get("href") for item in main if isinstance(item, dict)
     }
     layout_pages = layout.get("pages", {}) if isinstance(layout, dict) else {}
-    for feature in features:
+    content_priority = ["products", "services", "menu-items", "projects", "posts", "gallery-items", "events"]
+
+    def navigation_rank(feature):
+        resource = feature.get("read")
+        if resource in content_priority:
+            return content_priority.index(resource)
+        return 20 if resource else 30
+
+    for feature in sorted(features, key=navigation_rank):
         configured = layout_pages.get(feature["path"], {})
         if not isinstance(configured, dict):
             configured = {}
@@ -165,7 +174,10 @@ def build_site_manifest(tenant, preview=False):
         },
         "preview": preview,
         "branding": tenant.admin_theme,
-        "theme": (tenant.site_draft_theme if preview else tenant.site_theme) or tenant.admin_theme,
+        "theme": normalized_site_theme(
+            tenant.site_draft_theme if preview else tenant.site_theme,
+            tenant.admin_theme,
+        ),
         "navigation": navigation,
         "footer": (tenant.site_draft_footer if preview else tenant.site_footer) or {},
         "seo": (tenant.site_draft_seo if preview else tenant.site_seo) or {},

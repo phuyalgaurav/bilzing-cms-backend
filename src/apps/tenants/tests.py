@@ -107,6 +107,14 @@ class SharedConsumerCacheInvalidationTests(SimpleTestCase):
 
 
 class PublicSiteFeatureTests(SimpleTestCase):
+    def test_public_theme_does_not_inherit_admin_width_keywords(self):
+        from apps.tenants.theme import normalized_site_theme, validate_site_theme
+
+        theme = normalized_site_theme({}, {"content_width": "wide", "primary_color": "#123456"})
+        self.assertEqual(theme["content_width"], "100%")
+        self.assertEqual(theme["primary_color"], "#123456")
+        self.assertEqual(validate_site_theme({}, {"content_width": "wide"})["content_width"], "100%")
+
     def test_every_visitor_page_uses_a_real_public_module_capability(self):
         from apps.cms.module_api import MODULE_APIS
         from apps.cms.public_site import PUBLIC_SITE_FEATURES
@@ -182,6 +190,21 @@ class PublicSiteFeatureTests(SimpleTestCase):
         self.assertEqual(pages[0]["path"], "/products/categories")
         self.assertEqual(pages[0]["title"], "Shop by category")
         self.assertEqual(pages[0]["sections"][0]["id"], "category-intro")
+
+    def test_automatic_navigation_prioritizes_content_without_reordering_configured_links(self):
+        navigation = _navigation_with_feature_pages(
+            {"main": [{"label": "Contact", "href": "/contact"}]},
+            [
+                {"path": "/newsletter", "title": "Newsletter"},
+                {"path": "/offers", "title": "Offers", "read": "offers"},
+                {"path": "/menu", "title": "Menu", "read": "menu-items"},
+            ],
+            {},
+        )
+        self.assertEqual(
+            [item["href"] for item in navigation["main"]],
+            ["/contact", "/menu", "/offers", "/newsletter"],
+        )
 
     def test_feature_pages_are_in_navigation_by_default_and_can_be_hidden(self):
         features = [

@@ -1,3 +1,4 @@
+import copy
 import csv
 import json
 from io import StringIO
@@ -71,6 +72,7 @@ from .permissions import (
     HasResourceAction,
     IsTenantAdmin,
     IsTenantEditor,
+    IsPlatformDeveloper,
     IsTenantViewer,
     PublicReadOrResourceAction,
     TenantAdminAPIContentPermission,
@@ -443,7 +445,7 @@ class PublicSiteAccessView(APIView):
 class SiteBuilderView(APIView):
     """Tenant-admin managed public-site configuration for the shared renderer."""
 
-    permission_classes = [IsTenantEditor]
+    permission_classes = [IsPlatformDeveloper]
     throttle_classes = [TenantClientThrottle, AdminMutationThrottle]
 
     def get(self, request):
@@ -569,6 +571,62 @@ class SiteBuilderView(APIView):
                 for domain in tenant.domains.all()
             ],
         }
+
+
+class ReactRendererView(SiteBuilderView):
+    """Small developer-only contract; never loads module or domain editors."""
+
+    @staticmethod
+    def _payload(tenant):
+        return {
+            "site_hero": tenant.site_draft_hero or tenant.site_hero,
+            "manifest_version": tenant.site_manifest_version,
+        }
+
+    def patch(self, request):
+        if set(request.data) != {"site_hero"}:
+            raise ValidationError({"detail": "Only site_hero can be edited here."})
+        hero = request.data["site_hero"]
+        if not isinstance(hero, dict):
+            raise ValidationError({"site_hero": "Use a JSON object."})
+        self._validate_hero(hero)
+        if hero.get("mode") != "custom" or not hero.get("source", "").strip():
+            raise ValidationError({"site_hero": "Provide custom React source."})
+        tenant = request.tenant
+        tenant.site_draft_hero = hero
+        tenant.save(using="default", update_fields=["site_draft_hero", "updated_at"])
+        return Response(self._payload(tenant))
+
+    def post(self, request):
+        if request.data.get("action") != "publish":
+            raise ValidationError({"action": "Use publish."})
+        tenant = request.tenant
+        hero = tenant.site_draft_hero
+        self._validate_hero(hero)
+        if hero.get("mode") != "custom" or not hero.get("source", "").strip():
+            raise ValidationError({"site_hero": "Save React source before publishing."})
+        # Only publish React code; leave unrelated drafts and published data alone.
+        layout = copy.deepcopy(tenant.site_layout or {})
+        if not isinstance(layout, dict):
+            raise ValidationError({"site_layout": "Published layout must be an object."})
+        self._validate_layout(layout)
+        pages = layout.setdefault("pages", {})
+        home = pages.setdefault("/", {})
+        sections = home.setdefault("sections", [])
+        existing = next((item for item in sections if item.get("type") in {"hero", "custom_hero"}), None)
+        if existing is not None:
+            existing["type"] = "custom_hero"
+        else:
+            section_id = "developer-react"
+            existing_ids = {item["id"] for item in sections}
+            while section_id in existing_ids:
+                section_id += "-react"
+            sections.insert(0, {"id": section_id, "type": "custom_hero"})
+        self._validate_layout(layout)
+        tenant.site_hero = hero
+        tenant.site_layout = layout
+        tenant.save(using="default", update_fields=["site_hero", "site_layout", "updated_at"])
+        return Response(self._payload(tenant))
 
 
 class SiteDomainView(APIView):
