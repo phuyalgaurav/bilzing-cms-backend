@@ -96,12 +96,14 @@ def sandbox_hero(definition):
         "sdk_version": "1",
         "source": f'''const Hero = () => {{
   const [opening, setOpening] = React.useState(false);
+  const [cta, setCta] = React.useState({{{{label:"Contact us",href:"/contact"}}}});
+  React.useEffect(() => {{ bilzing.cta.get().then(setCta).catch(() => undefined); }}, []);
   return <main style={{{{boxSizing:"border-box",minHeight:"100vh",display:"grid",placeItems:"center",padding:"clamp(40px,8vw,110px)",background:"{background}",color:"white",fontFamily:"system-ui,sans-serif"}}}}>
     <div style={{{{width:"min(960px,100%)"}}}}>
       <small style={{{{color:"{accent}",fontWeight:800,letterSpacing:".16em"}}}}>{definition["name"].upper()}</small>
       <h1 style={{{{fontSize:"clamp(3rem,9vw,7rem)",lineHeight:.92,letterSpacing:"-.06em",margin:"16px 0"}}}}>{lead["title"]}</h1>
       <p style={{{{maxWidth:620,fontSize:"1.15rem",lineHeight:1.6,opacity:.75}}}}>{lead["body"]}</p>
-      <button id="hero-action" onClick={{() => {{ setOpening(true); bilzing.navigation.go("/contact"); }}}} style={{{{marginTop:18,padding:"13px 20px",border:0,borderRadius:999,fontWeight:800,cursor:"pointer"}}}}>{{opening ? "Opening contact…" : "Contact us"}}</button>
+      <button id="hero-action" onClick={{() => {{ setOpening(true); bilzing.cta.activate(); }}}} style={{{{marginTop:18,padding:"13px 20px",border:0,borderRadius:999,fontWeight:800,cursor:"pointer"}}}}>{{opening ? "Opening…" : cta.label || "Contact us"}}</button>
     </div>
   </main>;
 }};

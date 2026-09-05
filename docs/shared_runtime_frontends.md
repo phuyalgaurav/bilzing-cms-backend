@@ -113,9 +113,10 @@ generated hostname is already assigned to a different tenant.
 ## Custom hero sandbox
 
 The admin Website screen stores the tenant's custom hero as one `source`
-string containing the exact HTML, CSS, and JavaScript to execute. The draft
-preview and published consumer both wrap that same source with the Bilzing SDK
-and run it in an iframe with `sandbox="allow-scripts"` and a restrictive CSP.
+string containing executable React JSX. The draft preview and published
+consumer both compile that same source, mount it in a React root, and run it in
+an iframe with `sandbox="allow-scripts"` and a restrictive CSP. The iframe is
+edge-to-edge on the public site; it is not placed inside a consumer card.
 
 Custom code cannot make network requests, submit forms, create nested frames,
 read the parent page, or navigate the top-level page directly. It can request a
@@ -125,5 +126,13 @@ safe same-site navigation through:
 await bilzing.navigation.go("/contact");
 ```
 
-The backend rejects source larger than 100 KB and frame heights outside
+It can use React hooks, an approved `lucide-react` / `motion` package gateway,
+and the tenant-configured hero CTA without hard-coding it:
+
+```js
+const cta = await bilzing.cta.get();
+await bilzing.cta.activate();
+```
+
+The backend rejects source larger than 250 KB and frame heights outside
 320-900 pixels.
