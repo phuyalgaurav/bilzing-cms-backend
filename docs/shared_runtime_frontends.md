@@ -21,6 +21,20 @@ customer custom hostname    -> shared consumer deployment
 Only active tenants with verified mappings can resolve through the public site
 manifest endpoint. Admin mappings are intentionally rejected by that endpoint.
 
+## Admin runtime
+
+The shared admin extracts the tenant key from `<tenant>.admin.<base-domain>`.
+Authentication cookies contain tokens, not tenant configuration. Django checks
+the token tenant, requested tenant, and active membership on each request.
+After authentication, `/api/v1/tenant-config/` and `/api/v1/admin/modules/`
+provide branding, navigation, enabled modules, resource routes, and permissions.
+Configuration changes do not require a frontend rebuild.
+
+Set `NEXT_PUBLIC_API_URL` to the public backend URL,
+`CMS_API_INTERNAL_URL` to the backend URL used by server-side proxies, and
+`NEXT_PUBLIC_DEMO_MODE=false` on the admin deployment. For local development,
+the workspace `npm run local` starts the shared admin at port 3002.
+
 ## Consumer manifest
 
 The shared consumer calls:
@@ -88,8 +102,8 @@ domain is entered, the generated slug becomes `<slug>.demo.localhost` locally or
 2. Deploy the independent `bilzing-cms-consumer` repository once and attach
    `*.demo.bilzing.com`.
 3. Configure verified customer domains to point at the same consumer project.
-4. Apply all backend migrations through
-   `tenants.0013_automatic_tenant_slug_and_optional_domain`.
+4. Apply all current backend and tenant database migrations; do not stop at a
+   historical migration number.
 5. Verify two tenants through the same consumer deployment, then two tenants
    through the same admin deployment.
 6. Run the backfill below before retiring any externally managed old projects.

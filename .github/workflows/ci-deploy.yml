@@ -2,7 +2,9 @@ name: Backend CI and production deploy
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
 
 permissions:
   contents: read
@@ -26,6 +28,9 @@ jobs:
           ENV_FILE=.env.example docker compose --env-file .env.example -f prod.yml config -q
           docker compose -f test.yml config -q
 
+      - name: Test release script safety
+        run: python3 compose/production/test_deploy.py
+
       - name: Build the test image
         run: docker compose -f test.yml build
 
@@ -43,6 +48,7 @@ jobs:
 
   deploy:
     name: Deploy production backend
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20

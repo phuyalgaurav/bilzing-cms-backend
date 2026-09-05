@@ -4,8 +4,8 @@
 
 `main` is the protected production branch. Develop on `dev` or a feature
 branch, open a pull request, and merge only after checks pass. The backend
-workflow deploys only pushes to `main`; it does not create automatic PRs and
-does not deploy other branches.
+workflow tests pushes and pull requests to `main` and `dev`, but deploys only
+pushes to `main`. Pull requests and `dev` never receive deployment credentials.
 
 ## GitHub Actions configuration
 
@@ -27,7 +27,7 @@ the parsed key is not authorized for that VPS user.
 
 ## Workflow behavior
 
-On every push to `main`:
+CI runs these checks before a production release:
 
 1. validate local, test, and production Compose files;
 2. build the test image;
@@ -60,16 +60,56 @@ secrets—not tracked source files.
 
 `compose/production/deploy.sh`:
 
-- validates `prod.yml`;
+- validates `prod.yml`, using `${ENV_FILE:-.env}` for both Compose interpolation
+  and container configuration;
 - builds before downtime;
+- runs Django deployment checks from the new image;
 - runs `check_brevo_delivery` from the new image;
-- executes `docker compose down --remove-orphans` without `-v`;
-- starts with `up -d --wait`;
-- runs Django’s system check;
+- stops the application and background writers while keeping PostgreSQL and
+  Redis running;
+- starts with `up -d --wait --wait-timeout 300`; the web entrypoint migrates
+  the control plane and every tenant database before starting Gunicorn;
+- recreates Nginx so its upstream resolves the new web container, then checks
+  its configuration;
+- checks Django and verifies no control-plane migrations remain unapplied;
 - prints service state and recent logs on failure.
 
-PostgreSQL, Redis, tenant SQLite, static data, and media volumes survive the
-restart.
+PostgreSQL, Redis, tenant SQLite, and static volumes survive the restart. Media
+objects remain in R2. This is a maintenance-window release, not zero downtime.
+
+## Production configuration and verification
+
+For this installation, configure the VPS environment with:
+
+```dotenv
+CMS_BASE_DOMAIN=bilzing.com
+PUBLIC_API_URL=https://cms-backend.bilzing.com
+SHARED_FRONTEND_BASE_DOMAIN=bilzing.com
+SHARED_CONSUMER_CNAME_TARGET=1b524bcf6286c23d.vercel-dns-017.com
+SHARED_CONSUMER_REVALIDATE_URL=https://bilzing-cms-consumer.vercel.app/api/revalidate
+CSRF_TRUSTED_ORIGINS=https://cms-backend.bilzing.com
+```
+
+Set `SHARED_CONSUMER_REVALIDATE_SECRET` to the consumer's
+`CACHE_REVALIDATE_SECRET`; do not put the secret in source control. Keep existing
+database, SMTP, R2 and TLS credentials. Back up PostgreSQL, tenant SQLite files
+and media together before migrations, and test restoration. A database-only
+backup does not include tenant content. Quiesce writers or use SQLite's backup
+API; copying an active SQLite file without its WAL is not a safe backup.
+
+After release, review the shared-domain backfill in
+[Shared runtimes](shared_runtime_frontends.md), then verify a known active tenant:
+
+```bash
+curl --fail https://cms-backend.bilzing.com/health/
+curl --fail 'https://cms-backend.bilzing.com/api/v1/public/site-manifest/?hostname=TENANT.demo.bilzing.com'
+docker compose -f prod.yml ps
+docker compose -f prod.yml logs --tail=200 web celery_worker celery_beat nginx
+```
+
+Replace `TENANT` with an actual tenant slug. The health route is a liveness
+check; it does not prove tenant resolution, sign-in, uploads or email delivery.
+Verify those workflows before calling the production cutover complete.
 
 ## Shared frontend deployments
 
