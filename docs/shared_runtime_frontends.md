@@ -126,6 +126,15 @@ generated hostname is already assigned to a different tenant.
 
 ## Custom hero sandbox
 
+The admin `/website` route is a platform-developer React workspace, not a
+tenant-facing website builder. It uses `/api/v1/admin/react-renderer/` to load
+and save React source and publish it without publishing unrelated site drafts.
+Access requires an active platform staff user (`is_staff`) with a current
+tenant-bound editor-or-higher membership. Tenant owners do not receive access
+just because they hold the tenant `super_admin` role. The legacy builder API
+has the same platform-staff restriction. Deploy the backend before the admin
+update; existing sessions pick up the developer flag when refreshed.
+
 The admin Website screen stores the tenant's custom hero as one `source`
 string containing executable React JSX. The draft preview and published
 consumer both compile that same source, mount it in a React root, and run it in

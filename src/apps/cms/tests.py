@@ -187,6 +187,56 @@ class TenantIsolationAPITests(TransactionTestCase):
         refresh["role"] = role
         return str(refresh.access_token)
 
+    def test_react_renderer_rejects_tenant_owner_and_anonymous_requests(self):
+        endpoint = "/api/v1/admin/react-renderer/"
+        response = self.client.get(endpoint, HTTP_X_TENANT_KEY=self.tenant_key)
+        self.assertIn(response.status_code, (401, 403))
+        token = self.tenant_token()
+        for path in (endpoint, "/api/v1/admin/site-builder/"):
+            for method, body in (("get", None), ("patch", {"site_hero": {}}), ("post", {"action": "publish"})):
+                response = getattr(self.client, method)(
+                    path, body, format="json", HTTP_X_TENANT_KEY=self.tenant_key,
+                    HTTP_AUTHORIZATION=f"Bearer {token}",
+                )
+                self.assertEqual(response.status_code, 403)
+
+    def test_developer_renderer_saves_and_publishes_only_react(self):
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {"HTTP_X_TENANT_KEY": self.tenant_key, "HTTP_AUTHORIZATION": f"Bearer {token}"}
+        endpoint = "/api/v1/admin/react-renderer/"
+        self.tenant.site_seo = {"title": "Live title"}
+        self.tenant.site_draft_seo = {"title": "Unpublished title"}
+        self.tenant.site_layout = {"pages": {"/": {"sections": [{"id": "content", "type": "services"}]}}}
+        self.tenant.site_draft_layout = {"pages": {"/draft-only": {"sections": []}}}
+        self.tenant.save()
+        # Also cover the legacy GET payload that was never exercised previously.
+        self.assertEqual(self.client.get("/api/v1/admin/site-builder/", **headers).status_code, 200)
+        response = self.client.get(endpoint, **headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.data), {"site_hero", "manifest_version"})
+        hero = {"mode": "custom", "source": "render(<h1>Hello React</h1>);", "height": 520}
+        response = self.client.patch(endpoint, {"site_hero": hero}, format="json", **headers)
+        self.assertEqual(response.status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertNotEqual(self.tenant.site_hero, hero)
+        for _ in range(2):
+            response = self.client.post(endpoint, {"action": "publish"}, format="json", **headers)
+            self.assertEqual(response.status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.site_hero, hero)
+        self.assertEqual(self.tenant.site_seo, {"title": "Live title"})
+        self.assertEqual(self.tenant.site_draft_seo, {"title": "Unpublished title"})
+        self.assertIn("/draft-only", self.tenant.site_draft_layout["pages"])
+        self.assertEqual(len(self.tenant.site_layout["pages"]["/"]["sections"]), 2)
+        self.assertEqual(self.client.patch(endpoint, {"site_seo": {}}, format="json", **headers).status_code, 400)
+        # Revoking platform access must invalidate the same previously issued JWT.
+        user.is_staff = False
+        user.save(update_fields=["is_staff"])
+        self.assertEqual(self.client.get(endpoint, **headers).status_code, 403)
+
     def enable_modules(self, *module_keys):
         self.tenant.enabled_modules = list(
             dict.fromkeys((*self.tenant.enabled_modules, *module_keys))

@@ -118,6 +118,7 @@ def normalized_site_theme(theme, fallback=None):
     site_fallback = {
         key: value for key, value in (fallback or {}).items()
         if key in DEFAULT_SITE_THEME
+        and (key not in SITE_THEME_LENGTH_KEYS or _LENGTH_PATTERN.fullmatch(str(value)))
     }
     return {**default_site_theme(), **site_fallback, **(theme or {})}
 

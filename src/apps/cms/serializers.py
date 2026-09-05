@@ -225,6 +225,7 @@ class TenantTokenObtainPairSerializer(TokenObtainPairSerializer):
             refresh=str(refresh),
             access=str(refresh.access_token),
             role=member.role,
+            is_developer=self.user.is_staff,
             tenant_key=request.tenant_id,
         )
         return data
@@ -258,6 +259,7 @@ class TenantTokenRefreshSerializer(TokenRefreshSerializer):
         data = super().validate({"refresh": str(refresh)})
         data["tenant_key"] = refresh["tenant_key"]
         data["role"] = member.role
+        data["is_developer"] = user.is_staff
         return data
 
 

@@ -148,6 +148,19 @@ class IsTenantEditor(HasTenantRole):
     minimum_role = TenantRole.EDITOR
 
 
+class IsPlatformDeveloper(IsTenantEditor):
+    """Platform staff with a current, tenant-bound editor membership only."""
+
+    message = "This tool is restricted to platform developers."
+
+    def has_permission(self, request, view):
+        return bool(
+            super().has_permission(request, view)
+            and request.user.is_active
+            and request.user.is_staff
+        )
+
+
 class IsTenantAdmin(HasTenantRole):
     minimum_role = TenantRole.SUPER_ADMIN
 
