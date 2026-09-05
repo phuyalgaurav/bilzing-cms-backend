@@ -7,11 +7,10 @@ Bilzing CMS separates the platform control plane from tenant content.
 ```text
 Operator browser
   └─ Django admin control plane
-       ├─ PostgreSQL: tenants, global users, deployments, schedules
-       ├─ Celery/Redis: provisioning, email, deployment, cleanup
-       └─ Vercel + Cloudflare: tenant-admin hosting and DNS
+       ├─ PostgreSQL: tenants, hostname mappings, global users, schedules
+       └─ Celery/Redis: tenant provisioning, email, cache, cleanup
 
-Tenant admin / consumer frontend
+Shared tenant admin / shared consumer frontend
   └─ Django REST API
        ├─ tenant middleware resolves one active tenant
        ├─ database router selects that tenant SQLite database
@@ -28,9 +27,8 @@ abstract utilities only.
 `TenantIdentificationMiddleware` resolves one active `TenantSite` in this
 order:
 
-1. `X-Tenant-Key`;
-2. an exact configured tenant domain;
-3. `<tenant-key>.<CMS_BASE_DOMAIN>`.
+1. an internal `X-Tenant-Key` supplied by the trusted frontend server; or
+2. an exact, verified `TenantDomain` hostname.
 
 After validation, it registers a safe database alias and sets request-local
 tenant context. The database router rejects CMS access without that context.
@@ -73,26 +71,25 @@ Colliding names receive explicit paths such as `membership-plans`,
 ## Provisioning lifecycle
 
 1. An operator creates a tenant and first administrator in Django admin.
-2. The transaction commits, then Celery provisions the tenant.
+2. Django Admin provisions synchronously before returning success. Other trusted
+   programmatic creation paths queue the same idempotent task through Celery.
 3. Tenant migrations run and SQLite WAL/busy timeout are configured.
 4. built-in roles and the initial Super Admin membership are created.
 5. Optional sample content is seeded.
-6. When requested, the canonical admin frontend is deployed locally or to
-   Vercel with immutable tenant configuration.
-7. Vercel receives the custom domain; Cloudflare DNS is created when configured.
-8. The resulting URL and provider metadata are stored on `TenantSite`.
-9. Every stage records success or failure in `DeploymentLog`.
+6. A default site layout is initialized.
+7. `<tenant>.demo.<SHARED_FRONTEND_BASE_DOMAIN>` is mapped to the shared consumer.
+8. `<tenant>.admin.<SHARED_FRONTEND_BASE_DOMAIN>` is mapped to the shared admin.
+9. The result is recorded in `DeploymentLog`.
 
 The first administrator uses the credentials entered by the operator. Email is
 reserved for employee invitations and password recovery.
 
 ## Deletion lifecycle
 
-Deleting only an admin deployment removes its Vercel/local deployment and
-managed DNS while retaining tenant data. Deleting the tenant performs complete
-cleanup: deployment, domain, tenant database and journal files, tenant media,
-and unshared non-staff global login identities. Shared and Django-staff users
-are retained.
+Deleting a tenant removes its hostname rows by cascade, tenant database and
+journal files, tenant media, and unshared non-staff global login identities.
+The two shared frontend deployments are never tenant-owned and are not deleted.
+Shared and Django-staff users are retained.
 
 ## Caching and request protection
 
@@ -104,7 +101,6 @@ enforce tenant/user-or-IP policy deeper in the application.
 ## Dynamic browser origins
 
 Tenant browser origins are not maintained as a static production list. The
-CORS signal accepts origins belonging to active tenants: configured custom
-domains, platform subdomains, and saved admin frontend URLs. Disabling a tenant
-removes that authorization. `ALLOWED_HOSTS` validates the backend Host header;
+CORS signal accepts origins with a verified `TenantDomain` belonging to an
+active tenant. Disabling a tenant removes that authorization. `ALLOWED_HOSTS` validates the backend Host header;
 it is not a CORS origin list.

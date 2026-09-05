@@ -16,8 +16,8 @@ headers, and tenant-prefixed storage.
 5. Use a unique long Django key and unique database/Redis credentials.
 6. Authenticate the actual Brevo sender domain and rotate integration tokens
    when access changes.
-7. Scope Cloudflare, Vercel, R2, and GitHub credentials to the minimum required
-   account, zone, repository, bucket, and operations.
+7. Scope frontend-hosting, DNS, R2, and GitHub credentials to the minimum
+   required account, zone, repository, bucket, and operations.
 8. Store tenant SQLite files on persistent local block storage.
 9. Back up PostgreSQL, tenant databases, and media; test restoration.
 10. Run `python src/manage.py check --deploy`, migration checks, and the full
@@ -30,10 +30,10 @@ Review:
 - repeated `401`, `403`, `404`, and `429` patterns;
 - Celery task failures and Deployment Logs;
 - Brevo bounces, sender rejections, and suppressions;
-- Cloudflare/Vercel API failures;
+- shared frontend hosting and DNS failures;
 - tenant SQLite lock pressure and volume capacity;
 - unusual public submission volume;
-- orphaned deployments or DNS records;
+- incorrect or unverified hostname mappings;
 - dependency and operating-system security updates.
 
 Internet scanners routinely request unrelated paths and leaked-file names.
@@ -54,7 +54,7 @@ tokens while investigating.
 ## Incident response
 
 1. Disable the affected tenant or integration credential.
-2. Preserve relevant application, Nginx, Cloudflare, Brevo, Vercel, and audit
+2. Preserve relevant application, Nginx, DNS, Brevo, hosting, and audit
    logs without copying secrets into tickets/chat.
 3. Rotate exposed credentials and revoke sessions/tokens as appropriate.
 4. Verify cross-tenant isolation with direct tests before re-enabling.

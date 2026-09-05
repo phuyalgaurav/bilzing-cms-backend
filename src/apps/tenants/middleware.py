@@ -1,16 +1,19 @@
-from django.conf import settings
 from django.http import JsonResponse
 
 from .context import reset_current_tenant_key, set_current_tenant_key
 from .databases import register_tenant_database
-from .models import TenantSite
+from .models import TenantDomain, TenantSite
 
-PUBLIC_API_PREFIXES = ("/api/v1/auth/invitations/accept/",)
+PUBLIC_API_PREFIXES = (
+    "/api/v1/auth/invitations/accept/",
+    "/api/v1/public/site-manifest/",
+    "/api/v1/public/site-access/",
+)
 ADMIN_TENANT_SESSION_KEY = "cms_admin_tenant_key"
 
 
 class TenantIdentificationMiddleware:
-    """Resolve an active tenant from an API header, custom domain, or subdomain."""
+    """Resolve an active tenant from an internal API header or domain registry."""
 
     def __init__(self, get_response):
         self.get_response = get_response
@@ -45,6 +48,8 @@ class TenantIdentificationMiddleware:
                 .filter(tenant_key=key, is_active=True)
                 .first()
             )
+        from django.conf import settings
+
         admin_prefix = f"/{settings.ADMIN_URL.strip('/')}/"
         if request.path.startswith(admin_prefix):
             key = request.session.get(ADMIN_TENANT_SESSION_KEY, "").lower().strip()
@@ -55,21 +60,10 @@ class TenantIdentificationMiddleware:
                     .first()
                 )
         host = request.get_host().split(":", 1)[0].lower().rstrip(".")
-        tenant = (
-            TenantSite.objects.using("default")
-            .filter(domain__iexact=host, is_active=True)
+        mapping = (
+            TenantDomain.objects.using("default")
+            .select_related("tenant")
+            .filter(hostname__iexact=host, is_verified=True, tenant__is_active=True)
             .first()
         )
-        if tenant:
-            return tenant
-        base_domain = settings.CMS_BASE_DOMAIN.lower().strip(".")
-        suffix = f".{base_domain}"
-        if host.endswith(suffix):
-            subdomain = host[: -len(suffix)]
-            if subdomain and "." not in subdomain:
-                return (
-                    TenantSite.objects.using("default")
-                    .filter(tenant_key=subdomain, is_active=True)
-                    .first()
-                )
-        return None
+        return mapping.tenant if mapping else None

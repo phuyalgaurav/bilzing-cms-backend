@@ -4,24 +4,16 @@
   {{ block.super }}
   {% if change and not is_popup %}
     <li>
+      <form method="post" action="{% url 'admin:tenants_tenantsite_provision_sites' original.pk %}">
+        {% csrf_token %}
+        <button type="submit" class="historylink">Provision / repair sites</button>
+      </form>
+    </li>
+    <li>
       <form method="post" action="{% url 'admin:tenants_tenantsite_manage_cms' original.pk %}">
         {% csrf_token %}
         <button type="submit" class="historylink">Manage tenant CMS</button>
       </form>
     </li>
-    <li>
-      <form method="post" action="{% url 'admin:tenants_tenantsite_redeploy' original.pk %}">
-        {% csrf_token %}
-        <button type="submit" class="historylink">{% if original.admin_frontend_url %}Redeploy{% else %}Create{% endif %} admin deployment</button>
-      </form>
-    </li>
-    {% if original.admin_frontend_url %}
-      <li>
-        <form method="post" action="{% url 'admin:tenants_tenantsite_delete_deployment' original.pk %}" onsubmit="return confirm('Delete this tenant admin deployment and its custom domain? CMS data will remain.');">
-          {% csrf_token %}
-          <button type="submit" class="deletelink">Delete admin deployment</button>
-        </form>
-      </li>
-    {% endif %}
   {% endif %}
 {% endblock %}

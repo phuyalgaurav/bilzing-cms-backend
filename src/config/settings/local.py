@@ -1,6 +1,7 @@
 # ruff: noqa: F403, F405
 
 import socket
+import sys
 
 from .base import *
 
@@ -13,10 +14,9 @@ if not CELERY_PROCESS_ACTIVE:
     CELERY_TASK_ALWAYS_EAGER = True
 
 # Django debug toolbar settings (enabled by default in local development)
-INSTALLED_APPS += ["debug_toolbar"]
-MIDDLEWARE += [
-    "debug_toolbar.middleware.DebugToolbarMiddleware",
-]
+if "test" not in sys.argv:
+    INSTALLED_APPS += ["debug_toolbar"]
+    MIDDLEWARE += ["debug_toolbar.middleware.DebugToolbarMiddleware"]
 DEBUG_TOOLBAR_CONFIG = {
     "SHOW_TOOLBAR_CALLBACK": lambda request: True,
 }
@@ -47,8 +47,6 @@ CORS_ALLOW_HEADERS = [
 ]
 SESSION_COOKIE_SECURE = False
 CSRF_COOKIE_SECURE = False
-ADMIN_PANEL_DEPLOYMENT_MODE = "local"
-
 # Keep local startup self-contained. Supplying Brevo SMTP credentials switches
 # this back to the SMTP backend inherited from base settings.
 if not EMAIL_HOST_USER or not EMAIL_HOST_PASSWORD:

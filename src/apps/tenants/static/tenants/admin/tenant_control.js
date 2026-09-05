@@ -8,7 +8,7 @@
     if (title) {
       const subtitle = document.createElement("p");
       subtitle.className = "tenant-control-subtitle";
-      subtitle.textContent = "One control plane for modules, public exposure, presentation, and deployment.";
+      subtitle.textContent = "Set up the business, choose what it needs, and Bilzing will prepare the site and its workspace.";
       title.after(subtitle);
     }
 

@@ -17,11 +17,11 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from apps.tenants.context import tenant_context
 from apps.tenants.databases import register_tenant_database
 from apps.tenants.middleware import ADMIN_TENANT_SESSION_KEY
-from apps.tenants.models import DeploymentLog, TenantSite
+from apps.tenants.models import DeploymentLog, TenantDomain, TenantSite
 from apps.tenants.modules import MODULE_CATALOG
 from apps.tenants.services.account_email import password_reset_version
 from apps.tenants.signals import allow_active_tenant_cors_origin
-from apps.tenants.tasks import provision_tenant_task, redeploy_tenant_admin_task
+from apps.tenants.tasks import provision_tenant_task
 from apps.users.models import CustomUser
 
 from .models import (
@@ -44,6 +44,28 @@ from .module_api import (
 from .resource_models import RESOURCE_MODELS, resource_model
 
 register_tenant_database("test-tenant")
+
+
+class CmsCacheInvalidationSignalTests(SimpleTestCase):
+    @patch("apps.cms.signals.schedule_current_tenant_cache_invalidation")
+    def test_analytics_ingestion_does_not_expire_content_cache(self, invalidate):
+        from .resource_models import AnalyticsEvents
+        from .signals import invalidate_public_resource_cache
+
+        invalidate_public_resource_cache(
+            sender=AnalyticsEvents, instance=AnalyticsEvents(event_name="page_view")
+        )
+
+        invalidate.assert_not_called()
+
+    @patch("apps.cms.signals.schedule_current_tenant_cache_invalidation")
+    def test_public_resource_change_expires_tenant_cache(self, invalidate):
+        from .signals import invalidate_public_resource_cache
+
+        model = resource_model("service_catalog", "services")
+        invalidate_public_resource_cache(sender=model, instance=model())
+
+        invalidate.assert_called_once_with()
 
 
 class TenantAwareAdminTests(SimpleTestCase):
@@ -129,12 +151,25 @@ class TenantIsolationAPITests(TransactionTestCase):
                 tenant_key=self.tenant_key,
                 domain="custom.example",
                 admin_email="admin@example.com",
-                admin_frontend_url="https://cms-test-tenant.vercel.app",
                 admin_theme={
                     "brand_name": "Test CMS",
                     "primary_color": "#2563eb",
                 },
             )
+        TenantDomain.objects.create(
+            tenant=self.tenant,
+            hostname="custom.example",
+            kind=TenantDomain.CUSTOM,
+            is_primary=True,
+            is_verified=True,
+        )
+        TenantDomain.objects.create(
+            tenant=self.tenant,
+            hostname="test-tenant.admin.yourcms.test",
+            kind=TenantDomain.ADMIN,
+            is_primary=True,
+            is_verified=True,
+        )
         with tenant_context(self.tenant_key):
             Page.objects.create(
                 title="Published", slug="published", status="published", content={}
@@ -177,7 +212,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["tenant"]["key"], self.tenant_key)
-        self.assertEqual(payload["admin"]["url"], self.tenant.admin_frontend_url)
+        self.assertEqual(payload["admin"]["url"], self.tenant.admin_url)
         self.assertEqual(payload["endpoints"]["public_modules"], "/api/v1/public/modules/")
         pages = next(module for module in payload["modules"] if module["key"] == "website_pages")
         page_resource = next(resource for resource in pages["resources"] if resource["key"] == "pages")
@@ -1765,8 +1800,7 @@ class TenantIsolationAPITests(TransactionTestCase):
     def test_cors_origins_are_loaded_from_active_tenant_records(self):
         origins = [
             "https://custom.example",
-            "https://cms-test-tenant.vercel.app",
-            "https://test-tenant.yourcms.test",
+            "https://test-tenant.admin.yourcms.test",
         ]
         for origin in origins:
             signal_request = type(
@@ -2117,49 +2151,19 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertIn("cms_page", tenant_tables)
         self.assertNotIn("tenants_tenantsite", tenant_tables)
 
-    @patch("apps.tenants.tasks.remove_previous_tenant_admin_domain")
-    @patch("apps.tenants.tasks.deploy_tenant_admin")
-    def test_redeployment_removes_the_previous_managed_domain(
-        self, deploy, remove_previous_domain
-    ):
-        self.tenant.admin_deployment_provider = "vercel"
-        self.tenant.admin_deployment_domain = "old-admin.example.com"
-        self.tenant.save(
-            using="default",
-            update_fields=(
-                "admin_deployment_provider",
-                "admin_deployment_domain",
-                "updated_at",
-            ),
-        )
-        deploy.return_value = {
-            "url": "https://new-admin.example.com",
-            "domain": "new-admin.example.com",
-            "provider": "vercel",
-            "id": "deployment-2",
-        }
-
-        result = redeploy_tenant_admin_task.run(self.tenant.pk)
-
-        self.assertEqual(result, "https://new-admin.example.com")
-        remove_previous_domain.assert_called_once()
-        removed_tenant, removed_domain = remove_previous_domain.call_args.args
-        self.assertEqual(removed_tenant.pk, self.tenant.pk)
-        self.assertEqual(removed_domain, "old-admin.example.com")
-        self.tenant.refresh_from_db(using="default")
-        self.assertEqual(
-            self.tenant.admin_deployment_domain, "new-admin.example.com"
-        )
-
-    @patch("apps.tenants.tasks.deploy_tenant_admin")
-    def test_provisioning_seeds_roles_and_records_deployment(self, deploy):
-        deploy.return_value = {
-            "url": "https://test-tenant.vercel.app",
-            "id": "deployment-1",
-            "provider": "vercel",
-        }
+    @override_settings(SHARED_FRONTEND_BASE_DOMAIN="bilzing.test")
+    def test_provisioning_creates_both_shared_sites_and_tenant_content(self):
+        self.tenant.domain = "test-tenant.demo.bilzing.test"
+        self.tenant.save(using="default", update_fields=["domain"])
         result = provision_tenant_task.run(self.tenant.pk)
-        self.assertEqual(result, "https://test-tenant.vercel.app")
+        self.assertEqual(
+            result,
+            {
+                "tenant_key": self.tenant_key,
+                "site_url": "https://test-tenant.demo.bilzing.test",
+                "admin_url": "https://test-tenant.admin.bilzing.test",
+            },
+        )
         with tenant_context(self.tenant_key):
             self.assertEqual(
                 set(TenantRole.objects.values_list("name", flat=True)),
@@ -2179,47 +2183,72 @@ class TenantIsolationAPITests(TransactionTestCase):
             )
             self.assertEqual(Navigation.objects.count(), 2)
             self.assertEqual(Post.objects.count(), 1)
+        self.assertEqual(
+            set(
+                TenantDomain.objects.filter(
+                    tenant=self.tenant, hostname__endswith=".bilzing.test"
+                ).values_list("hostname", "kind", "is_primary", "is_verified")
+            ),
+            {
+                ("test-tenant.demo.bilzing.test", TenantDomain.DEMO, True, True),
+                ("test-tenant.admin.bilzing.test", TenantDomain.ADMIN, True, True),
+            },
+        )
+        self.tenant.refresh_from_db()
+        self.assertEqual(
+            self.tenant.admin_url,
+            "https://test-tenant.admin.bilzing.test",
+        )
         self.assertTrue(
             DeploymentLog.objects.filter(tenant=self.tenant, status="ready").exists()
         )
 
-    @patch("apps.tenants.tasks.deploy_tenant_admin")
-    def test_provisioning_can_skip_admin_frontend(self, deploy):
-        self.tenant.provision_admin_frontend = False
-        self.tenant.save(using="default", update_fields=["provision_admin_frontend"])
+    @override_settings(SHARED_FRONTEND_BASE_DOMAIN="bilzing.test")
+    def test_provisioning_is_idempotent(self):
+        self.tenant.domain = "test-tenant.demo.bilzing.test"
+        self.tenant.save(using="default", update_fields=["domain"])
+        first = provision_tenant_task.run(self.tenant.pk)
+        second = provision_tenant_task.run(self.tenant.pk)
+
+        self.assertEqual(second, first)
+        self.assertEqual(
+            TenantDomain.objects.filter(
+                tenant=self.tenant, hostname__endswith=".bilzing.test"
+            ).count(),
+            2,
+        )
+
+    @override_settings(SHARED_FRONTEND_BASE_DOMAIN="localhost")
+    def test_provisioning_uses_http_for_local_shared_runtime_sites(self):
+        self.tenant.domain = "test-tenant.demo.localhost"
+        self.tenant.save(using="default", update_fields=["domain"])
 
         result = provision_tenant_task.run(self.tenant.pk)
 
-        self.assertEqual(result, "")
-        deploy.assert_not_called()
-        self.assertTrue(
-            DeploymentLog.objects.filter(
-                tenant=self.tenant,
-                status="ready",
-                message__contains="deployment skipped",
-            ).exists()
+        self.assertEqual(result["site_url"], "http://test-tenant.demo.localhost:3000")
+        self.assertEqual(result["admin_url"], "http://test-tenant.admin.localhost:3002")
+        self.tenant.refresh_from_db()
+        self.assertEqual(
+            self.tenant.admin_url, "http://test-tenant.admin.localhost:3002"
         )
 
-    @patch("apps.tenants.tasks.deploy_tenant_admin")
-    def test_admin_frontend_can_be_redeployed_without_reprovisioning(self, deploy):
-        from apps.tenants.tasks import redeploy_tenant_admin_task
+    @override_settings(SHARED_FRONTEND_BASE_DOMAIN="bilzing.test")
+    def test_provisioning_keeps_custom_domain_and_creates_both_runtime_domains(self):
+        self.tenant.domain = "shop.customer.example"
+        self.tenant.save(using="default", update_fields=["domain"])
 
-        deploy.return_value = {
-            "url": "https://updated-tenant.vercel.app",
-            "id": "deployment-2",
-            "provider": "vercel",
-        }
+        result = provision_tenant_task.run(self.tenant.pk)
 
-        result = redeploy_tenant_admin_task.run(self.tenant.pk)
-
-        self.assertEqual(result, "https://updated-tenant.vercel.app")
-        self.tenant.refresh_from_db()
-        self.assertEqual(self.tenant.admin_frontend_url, result)
-        self.assertTrue(
-            DeploymentLog.objects.filter(
-                tenant=self.tenant,
-                status="ready",
-                message="Admin frontend redeployment completed",
-                external_id="deployment-2",
-            ).exists()
+        self.assertEqual(result["site_url"], "https://shop.customer.example")
+        self.assertEqual(
+            set(
+                TenantDomain.objects.filter(tenant=self.tenant).values_list(
+                    "hostname", "kind", "is_verified"
+                )
+            ),
+            {
+                ("shop.customer.example", TenantDomain.CUSTOM, True),
+                ("test-tenant.demo.bilzing.test", TenantDomain.DEMO, True),
+                ("test-tenant.admin.bilzing.test", TenantDomain.ADMIN, True),
+            },
         )

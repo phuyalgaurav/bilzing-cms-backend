@@ -1,10 +1,35 @@
 .tenant-control-subtitle { margin: -.5rem 0 1.25rem; color: var(--body-quiet-color); max-width: 70rem; }
-.tenant-module-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .75rem; padding: .75rem; border: 1px solid var(--hairline-color); border-radius: 6px; background: var(--darkened-bg); }
-.tenant-module-toolbar input { min-width: 15rem; flex: 1; }
-.tenant-module-toolbar button { padding: .45rem .75rem; border: 1px solid var(--hairline-color); border-radius: 4px; background: var(--body-bg); color: var(--body-fg); cursor: pointer; }
-.tenant-module-toolbar strong { margin-left: auto; white-space: nowrap; }
-.tenant-module-option { display: inline-flex !important; align-items: flex-start; width: min(22rem, 100%); min-height: 2.25rem; padding: .45rem .6rem; margin: .15rem; border: 1px solid var(--hairline-color); border-radius: 5px; background: var(--body-bg); }
-.tenant-module-required::after { content: "Required"; margin-left: auto; padding: .1rem .35rem; border-radius: 999px; background: var(--selected-bg); color: var(--body-quiet-color); font-size: .68rem; text-transform: uppercase; }
+.tenant-module-picker { width: min(76rem, 100%); }
+.tenant-preset-guide { display: grid; gap: .3rem; margin: 0 0 1rem; padding: 1rem 1.1rem; border: 1px solid color-mix(in srgb, var(--primary) 32%, var(--hairline-color)); border-radius: 8px; background: color-mix(in srgb, var(--primary) 7%, var(--body-bg)); }
+.tenant-preset-guide > span { color: var(--primary); font-size: .68rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.tenant-preset-guide > strong { font-size: 1.08rem; }
+.tenant-preset-guide p, .tenant-preset-guide small { margin: 0; }
+.tenant-preset-guide p { max-width: 55rem; color: var(--body-fg); }
+.tenant-preset-guide small { color: var(--body-quiet-color); }
+.tenant-module-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .55rem; margin-bottom: 1rem; padding: .8rem; border: 1px solid var(--hairline-color); border-radius: 8px; background: var(--darkened-bg); }
+.tenant-module-toolbar label { display: grid; min-width: min(19rem, 100%); flex: 1; gap: .3rem; color: var(--body-quiet-color); font-size: .72rem; font-weight: 700; }
+.tenant-module-toolbar input { box-sizing: border-box; width: 100%; min-height: 2.35rem; }
+.tenant-module-toolbar button { min-height: 2.35rem; padding: .45rem .75rem; border: 1px solid var(--hairline-color); border-radius: 5px; background: var(--body-bg); color: var(--body-fg); cursor: pointer; }
+.tenant-module-toolbar button:hover { border-color: var(--primary); color: var(--primary); }
+.tenant-module-toolbar strong { margin-left: auto; padding: .55rem .25rem; white-space: nowrap; }
+.tenant-module-groups { display: grid; gap: .9rem; }
+.tenant-module-group { overflow: hidden; border: 1px solid var(--hairline-color); border-radius: 8px; background: var(--body-bg); }
+.tenant-module-group > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; padding: .9rem 1rem; border-bottom: 1px solid var(--hairline-color); background: var(--darkened-bg); }
+.tenant-module-group h3, .tenant-module-group p { margin: 0; }
+.tenant-module-group h3 { margin-bottom: .2rem; font-size: .92rem; }
+.tenant-module-group p { color: var(--body-quiet-color); font-size: .78rem; }
+.tenant-module-group-count { flex: 0 0 auto; padding: .2rem .45rem; border-radius: 999px; background: var(--body-bg); color: var(--body-quiet-color); font-size: .7rem; font-weight: 700; }
+.tenant-module-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr)); gap: .6rem; padding: .75rem; }
+.tenant-module-options > div { min-width: 0; }
+.tenant-module-option { position: relative; display: flex !important; box-sizing: border-box; align-items: flex-start; width: 100%; height: 100%; min-height: 5.2rem; gap: .7rem; padding: .8rem; border: 1px solid var(--hairline-color); border-radius: 7px; background: var(--body-bg); cursor: pointer; transition: border-color 140ms ease, background 140ms ease, transform 140ms ease; }
+.tenant-module-option:hover { border-color: color-mix(in srgb, var(--primary) 48%, var(--hairline-color)); background: color-mix(in srgb, var(--primary) 4%, var(--body-bg)); transform: translateY(-1px); }
+.tenant-module-option input { flex: 0 0 auto; margin-top: .2rem; }
+.tenant-module-copy { display: grid; min-width: 0; gap: .25rem; padding-right: .25rem; }
+.tenant-module-name { color: var(--body-fg); font-weight: 700; }
+.tenant-module-copy small { color: var(--body-quiet-color); font-size: .76rem; line-height: 1.4; }
+.tenant-module-required { cursor: default; background: var(--darkened-bg); }
+.tenant-module-badge { position: absolute; top: .55rem; right: .55rem; padding: .12rem .4rem; border-radius: 999px; background: var(--selected-bg); color: var(--body-quiet-color); font-size: .62rem; font-weight: 700; letter-spacing: .035em; text-transform: uppercase; }
+.tenant-module-required .tenant-module-copy { padding-right: 5.9rem; }
 .tenant-public-access .form-row { border-bottom: 1px solid var(--hairline-color); }
 .tenant-public-access [id^="id_public_"] { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .25rem .75rem; width: 100%; }
 .tenant-public-access [id^="id_public_"] > div { min-width: 0; }
@@ -53,4 +78,4 @@
 .tenant-dashboard-card span { display: grid; gap: .15rem; }
 .tenant-dashboard-card small { color: var(--body-quiet-color); }
 input[type="color"] { width: 4rem; min-height: 2.5rem; padding: .2rem; }
-@media (max-width: 767px) { .tenant-module-option { width: 100%; } .tenant-sidebar-builder-head, .tenant-dashboard-builder-head { align-items: flex-start; flex-direction: column; } .tenant-sidebar-categories, .tenant-dashboard-cards { grid-template-columns: 1fr; } }
+@media (max-width: 767px) { .tenant-module-toolbar { align-items: stretch; flex-direction: column; } .tenant-module-toolbar label, .tenant-module-toolbar button { width: 100%; } .tenant-module-toolbar strong { margin-left: 0; } .tenant-module-options { grid-template-columns: 1fr; } .tenant-module-group > header { align-items: flex-start; flex-direction: column; } .tenant-sidebar-builder-head, .tenant-dashboard-builder-head { align-items: flex-start; flex-direction: column; } .tenant-sidebar-categories, .tenant-dashboard-cards { grid-template-columns: 1fr; } }

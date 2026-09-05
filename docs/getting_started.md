@@ -4,12 +4,10 @@
 
 - Docker with Compose
 - Git
-- Node.js and npm only when running the admin frontend directly
-- the sibling `bilzing-cms-admin` repository for local tenant-admin deployment
+- Node.js and npm for the shared admin/consumer frontends
 
-The workspace root contains two independent Git repositories. Run backend Git
-commands inside `bilzing-cms-backend` and frontend Git commands inside
-`bilzing-cms-admin`.
+The workspace root contains independent backend, admin, and consumer Git
+repositories. Run Git commands inside the relevant repository.
 
 ## Run the backend locally
 
@@ -28,22 +26,27 @@ docker compose -f local.yml exec web python src/manage.py createsuperuser
 Open the Django admin using `DJANGO_ADMIN_URL`. The API is available at
 `http://localhost:8000`.
 
-The local Compose configuration mounts `../bilzing-cms-admin` as the canonical
-admin source. If it lives elsewhere, set
-`ADMIN_PANEL_LOCAL_REPOSITORY_PATH=/absolute/path/to/bilzing-cms-admin` before
-starting Compose. Tenant-admin workspaces are disposable copies under the
-configured deployment directory and use ports 3000–3099 by default.
+From the parent workspace, `npm run local` starts this backend plus one shared
+admin and one shared consumer process and seeds representative tenants.
 
 ## Create the first tenant
 
 1. Open the Django control plane.
 2. Add a Tenant Site.
-3. Enter its name, unique tenant key, domain, administrator email, and initial
-   password.
-4. Choose a preset, then adjust enabled modules.
-5. Enable sample data only when wanted.
-6. Enable admin-frontend provisioning when the tenant needs its admin site.
-7. Save and monitor Deployment Logs.
+3. Enter its name, optional custom domain, administrator email, and initial
+   password. The immutable internal slug is generated from the name.
+4. Under **What are you building?**, choose the closest recommended starting
+   point. The form explains what it includes and immediately updates the
+   grouped feature cards below it.
+5. Add or remove optional features. Website pages, media, users and business
+   settings are clearly marked as always included. Search works across feature
+   names and descriptions.
+6. Keep **Add starter content** enabled when the new owner would benefit from
+   example pages and navigation. Public permissions, workspace layout and raw
+   theme configuration already have safe defaults and can remain collapsed.
+7. Save. Django provisions the tenant database and both sites before reporting
+   success. Use **Provision / repair sites** or Deployment Logs if a retry is
+   needed.
 
 The first owner is not emailed. Sign in using the credentials entered above.
 Invite later employees from Members; those users receive email.
