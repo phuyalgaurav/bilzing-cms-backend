@@ -194,8 +194,7 @@ in this order so no consumer sends fields that the live API cannot accept:
    consumes the expanded response.
 3. Release each consumer tracker and verify its same-origin proxy against the
    live capability directory.
-4. Redeploy existing generated tenant admins; updating the admin template
-   repository alone does not rebuild already-created tenant deployments.
+4. Release the shared admin once; every tenant then uses the same runtime.
 
 A production smoke test is complete only when all of these are true:
 

@@ -18,6 +18,10 @@ from .views import (
     PageViewSet,
     PostViewSet,
     PublicModuleDirectoryView,
+    PublicSiteManifestView,
+    PublicSiteAccessView,
+    SiteBuilderView,
+    SiteDomainView,
     RateLimitPolicyView,
     TenantAdminConfigView,
     TenantCapabilitiesView,
@@ -156,6 +160,8 @@ def canonical_resource_patterns():
 
 
 urlpatterns = [
+    path("public/site-manifest/", PublicSiteManifestView.as_view(), name="public-site-manifest"),
+    path("public/site-access/", PublicSiteAccessView.as_view(), name="public-site-access"),
     path("rate-limits/", RateLimitPolicyView.as_view(), name="rate-limits"),
     path("tenant-capabilities/", TenantCapabilitiesView.as_view(), name="tenant-capabilities"),
     path("tenant-config/", TenantAdminConfigView.as_view(), name="tenant-config"),
@@ -163,6 +169,9 @@ urlpatterns = [
     path("admin/modules/", AdminModuleDirectoryView.as_view(), name="admin-modules"),
     path("admin/role-policies/", TenantRolePolicyView.as_view(), name="admin-role-policies"),
     path("admin/analytics/summary/", AnalyticsSummaryView.as_view(), name="admin-analytics-summary"),
+    path("admin/site-builder/", SiteBuilderView.as_view(), name="admin-site-builder"),
+    path("admin/site-domains/", SiteDomainView.as_view(), name="admin-site-domains"),
+    path("admin/site-domains/<int:domain_id>/", SiteDomainView.as_view(), name="admin-site-domain-detail"),
     path("public/modules/", PublicModuleDirectoryView.as_view(), name="public-modules"),
     path(
         "auth/invitations/accept/",

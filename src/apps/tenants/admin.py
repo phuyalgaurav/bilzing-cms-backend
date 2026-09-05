@@ -12,14 +12,16 @@ from django.db import models, transaction
 from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
+from django.utils.html import format_html
 from django_json_widget.widgets import JSONEditorWidget
 
 from apps.cms.module_api import MODULE_APIS
 
 from .context import tenant_context
 from .databases import register_tenant_database, tenant_database_path
+from .domains import runtime_url
 from .middleware import ADMIN_TENANT_SESSION_KEY
-from .models import DeploymentLog, TenantSite
+from .models import DeploymentLog, TenantDomain, TenantSite
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
 from .presentation import (
     DASHBOARD_WIDGET_CHOICES,
@@ -47,10 +49,65 @@ THEME_COLOR_KEYS = (
 THEME_URL_KEYS = (
     "support_url",
 )
+MODULE_GROUPS = (
+    {
+        "key": "essentials",
+        "label": "Website essentials",
+        "description": "Always included: pages, media, staff access and business settings.",
+        "modules": BASE_MODULES,
+    },
+    {
+        "key": "audience",
+        "label": "Content and audience",
+        "description": "Publish information, attract visitors and handle conversations.",
+        "modules": (
+            "contact_management", "seo_management", "analytics", "notifications",
+            "blog", "team_management", "service_catalog", "gallery",
+            "location_management", "faq",
+        ),
+    },
+    {
+        "key": "commerce",
+        "label": "Selling and customer operations",
+        "description": "Sell products or plans and manage the work around each sale.",
+        "modules": (
+            "product_catalog", "inventory", "orders", "payments", "delivery",
+            "customer_management", "reviews", "offers", "membership", "quotation",
+            "invoice", "subscription",
+        ),
+    },
+    {
+        "key": "scheduling",
+        "label": "Bookings and experiences",
+        "description": "Manage time, attendance, spaces, menus and listings.",
+        "modules": (
+            "booking", "events", "room_management", "menu_management",
+            "property_listings",
+        ),
+    },
+    {
+        "key": "records",
+        "label": "Relationships and specialist records",
+        "description": "Structured workflows for teams with sensitive or long-running records.",
+        "modules": (
+            "crm", "document_management", "patient_records", "admissions",
+            "student_management", "case_management",
+        ),
+    },
+)
 User = get_user_model()
 
 
 class TenantSiteAdminForm(forms.ModelForm):
+    domain = forms.CharField(
+        required=False,
+        label="Custom public domain (optional)",
+        help_text=(
+            "Leave blank for the automatic name-based demo hostname. "
+            "For example, My Shop becomes my-shop.demo.localhost locally "
+            "or my-shop.demo.bilzing.com in production."
+        ),
+    )
     admin_theme = forms.JSONField(
         required=False,
         label="Theme JSON",
@@ -80,7 +137,8 @@ class TenantSiteAdminForm(forms.ModelForm):
         choices=tuple((key, value[0]) for key, value in MODULE_CATALOG.items()),
         widget=forms.CheckboxSelectMultiple,
         required=False,
-        help_text="Base modules are mandatory and will be restored automatically.",
+        label="Features included",
+        help_text="Start with a recommended setup, then add or remove anything that does not fit.",
     )
     sidebar_navigation = forms.CharField(
         required=False,
@@ -125,7 +183,15 @@ class TenantSiteAdminForm(forms.ModelForm):
     class Meta:
         model = TenantSite
         fields = "__all__"
-        exclude = ("role_permissions",)
+        exclude = (
+            "tenant_key",
+            "role_permissions",
+            "site_layout",
+            "site_seo",
+            "site_footer",
+            "site_hero",
+            "site_access",
+        )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -143,12 +209,36 @@ class TenantSiteAdminForm(forms.ModelForm):
             )
         self.fields["public_read_resources"].choices = public_read_choices
         self.fields["public_create_resources"].choices = public_create_choices
+        self.fields["module_preset"].label = "What are you building?"
+        self.fields["module_preset"].help_text = (
+            "Choose the closest starting point. It only recommends features; "
+            "you can customize the exact list below."
+        )
+        self.fields["seed_dummy_data"].label = "Add starter content"
+        self.fields["seed_dummy_data"].help_text = (
+            "Create example pages, navigation and content so the new site is not empty."
+        )
+        self.fields["is_active"].label = "Tenant is active"
         self.fields["module_preset"].widget.attrs.update(
             {
                 "data-base-modules": json.dumps(BASE_MODULES),
                 "data-module-presets": json.dumps(
                     {key: list(value["modules"]) for key, value in PRESETS.items()}
                 ),
+                "data-preset-details": json.dumps(
+                    {
+                        key: {
+                            "label": value["label"],
+                            "description": value["description"],
+                            "modules": list(value["modules"]),
+                        }
+                        for key, value in PRESETS.items()
+                    }
+                ),
+                "data-module-descriptions": json.dumps(
+                    {key: value[1] for key, value in MODULE_CATALOG.items()}
+                ),
+                "data-module-groups": json.dumps(MODULE_GROUPS),
             }
         )
         if self.instance and self.instance.pk:
@@ -239,6 +329,11 @@ class TenantSiteAdminForm(forms.ModelForm):
                 preset, self.cleaned_data["enabled_modules"]
             ).enabled_modules
         )
+
+    def clean_domain(self):
+        from .domains import normalize_hostname
+
+        return normalize_hostname(self.cleaned_data.get("domain", ""))
 
     def clean_admin_theme(self):
         theme = self.cleaned_data.get("admin_theme")
@@ -349,10 +444,10 @@ class TenantSiteAdminForm(forms.ModelForm):
         # These form-specific assets are intentionally versioned. Production static files
         # are cached aggressively, so a new visual control must not reuse an old URL.
         css: ClassVar = {
-            "all": ("/static/tenants/admin/tenant_control.css?v=20260812-visual2",)
+            "all": ("/static/tenants/admin/tenant_control.css?v=20260905-humane1",)
         }
         js: ClassVar = (
-            "/static/tenants/admin/tenant_modules.js?v=20260812-visual2",
+            "/static/tenants/admin/tenant_modules.js?v=20260905-humane1",
             "/static/tenants/admin/tenant_control.js?v=20260813-theme-runtime",
         )
 
@@ -363,31 +458,22 @@ class TenantSiteAdmin(admin.ModelAdmin):
     change_form_template = "admin/tenants/tenantsite/change_form.html"
     list_display = (
         "name",
-        "tenant_key",
-        "domain",
+        "public_site",
+        "admin_site_link",
+        "provisioning_status",
         "admin_email",
         "module_preset",
-        "provision_admin_frontend",
-        "deployment_status",
-        "admin_deployment_provider",
-        "admin_deployment_domain",
         "is_active",
     )
     list_filter = (
         "module_preset",
         "is_active",
-        "provision_admin_frontend",
-        "admin_deployment_provider",
     )
-    search_fields = ("name", "tenant_key", "domain", "admin_email")
-    actions = (
-        "redeploy_admin_frontends",
-        "delete_admin_deployments",
-    )
+    search_fields = ("name", "domain", "admin_email")
+    actions = ("provision_selected_sites",)
     readonly_fields = (
-        "admin_frontend_url",
-        "admin_deployment_provider",
-        "admin_deployment_domain",
+        "public_site",
+        "admin_site_link",
         "created_at",
         "updated_at",
     )
@@ -395,47 +481,92 @@ class TenantSiteAdmin(admin.ModelAdmin):
         models.JSONField: {"widget": JSONEditorWidget},
     }
 
-    def deployment_status(self, obj):
-        if obj.admin_frontend_url:
-            return "Deployed"
-        return "Not deployed"
+    @admin.display(description="Public site")
+    def public_site(self, obj):
+        hostname = (
+            obj.domains.filter(
+                kind__in=(TenantDomain.CUSTOM, TenantDomain.DEMO),
+                is_verified=True,
+            )
+            .order_by("kind", "-is_primary", "hostname")
+            .values_list("hostname", flat=True)
+            .first()
+        )
+        if not hostname:
+            return "Not provisioned"
+        return format_html(
+            '<a href="{}" target="_blank">{}</a>',
+            runtime_url(hostname, local_port=3000),
+            hostname,
+        )
 
-    deployment_status.short_description = "Deployment"
+    @admin.display(description="Admin site")
+    def admin_site_link(self, obj):
+        hostname = obj.admin_hostname
+        if not hostname:
+            return "Not provisioned"
+        return format_html(
+            '<a href="{}" target="_blank">{}</a>',
+            runtime_url(hostname, local_port=3002),
+            hostname,
+        )
+
+    @admin.display(description="Provisioning")
+    def provisioning_status(self, obj):
+        kinds = set(
+            obj.domains.filter(is_verified=True).values_list("kind", flat=True)
+        )
+        if TenantDomain.DEMO in kinds and TenantDomain.ADMIN in kinds:
+            return "Ready"
+        latest = obj.deployment_logs.order_by("-created_at").first()
+        return latest.status.title() if latest else "Not started"
+
     fieldsets = (
         (
-            "Tenant",
+            "1. Business and owner",
             {
                 "fields": (
                     "name",
-                    "tenant_key",
                     "domain",
                     "admin_email",
                     "admin_password",
                     "confirm_admin_password",
-                    "module_preset",
-                    "enabled_modules",
-                    "sidebar_navigation",
-                    "dashboard_widgets",
                     "seed_dummy_data",
                     "is_active",
-                )
+                ),
+                "description": "Name the business and create the first person who will manage its website.",
             },
         ),
         (
-            "Public website access",
+            "2. Choose what this tenant needs",
             {
+                "fields": ("module_preset", "enabled_modules"),
+                "description": "Pick a familiar starting point. Bilzing shows the essentials and recommended features in plain language before anything is provisioned.",
+            },
+        ),
+        (
+            "3. Public website permissions",
+            {
+                "classes": ("collapse",),
                 "fields": (
                     "public_read_resources",
                     "public_create_resources",
                 ),
-                "description": "Choose exactly which enabled resources the public website may read or submit. These controls can only narrow the platform-safe public contract.",
+                "description": "Optional advanced control. Safe visitor pages and forms are selected automatically from the chosen features; expand this only to narrow them further.",
             },
         ),
         (
-            "Brand identity",
+            "4. Tenant workspace layout",
+            {
+                "classes": ("collapse",),
+                "fields": ("sidebar_navigation", "dashboard_widgets"),
+                "description": "Optional. Reorder the tenant's CMS sidebar and choose its dashboard sections. Sensible defaults are already applied.",
+            },
+        ),
+        (
+            "5. Brand identity",
             {
                 "fields": (
-                    "provision_admin_frontend",
                     "admin_logo",
                     "admin_favicon",
                     "admin_login_background",
@@ -447,8 +578,9 @@ class TenantSiteAdmin(admin.ModelAdmin):
             },
         ),
         (
-            "Theme JSON",
+            "Advanced theme",
             {
+                "classes": ("collapse",),
                 "fields": ("admin_theme",),
                 "description": (
                     "The single source of truth delivered to the tenant admin by "
@@ -458,17 +590,12 @@ class TenantSiteAdmin(admin.ModelAdmin):
             },
         ),
         (
-            "Deployment",
+            "Provisioned sites",
             {
-                "fields": (
-                    "admin_frontend_url",
-                    "admin_deployment_provider",
-                    "admin_deployment_domain",
-                ),
+                "fields": ("public_site", "admin_site_link"),
                 "description": (
-                    "Every tenant uses the same canonical admin-frontend repository. "
-                    "Branding and presentation settings are fetched from the API at "
-                    "runtime, so saving them does not require a tenant redeployment."
+                    "Saving a new tenant automatically provisions both hostnames on "
+                    "the shared runtimes. No frontend deployment is created per tenant."
                 ),
             },
         ),
@@ -514,7 +641,13 @@ class TenantSiteAdmin(admin.ModelAdmin):
                 password=password,
                 is_active=True,
             )
+        if not change:
+            # Django Admin promises a ready site when Create tenant returns.
+            # Other programmatic creation paths keep the asynchronous signal.
+            obj._provision_synchronously = True
         super().save_model(request, obj, form, change)
+        if not change:
+            self._provision_now(request, obj)
         theme = normalized_admin_theme(obj.admin_theme)
         branding_fields = {
             "admin_logo": "logo_url",
@@ -557,47 +690,14 @@ class TenantSiteAdmin(admin.ModelAdmin):
                         name=role, defaults={"permissions": permissions}
                     )
 
-    @admin.action(description="Redeploy selected tenant admin frontends")
-    def redeploy_admin_frontends(self, request, queryset):
-        from .tasks import redeploy_tenant_admin_task
-
-        tenant_ids = list(queryset.values_list("pk", flat=True))
-        for tenant_id in tenant_ids:
-            transaction.on_commit(
-                lambda tenant_id=tenant_id: redeploy_tenant_admin_task.delay(tenant_id)
-            )
-        self.message_user(
-            request,
-            f"Queued admin frontend redeployment for {len(tenant_ids)} tenant(s).",
-        )
-
-    @admin.action(description="Delete admin deployments for selected tenants")
-    def delete_admin_deployments(self, request, queryset):
-        from .tasks import delete_tenant_admin_task
-
-        deployed = queryset.filter(admin_frontend_url__isnull=False).exclude(
-            admin_frontend_url=""
-        )
-        tenant_ids = list(deployed.values_list("pk", flat=True))
-        if not tenant_ids:
-            self.message_user(
-                request,
-                "No tenants with active deployments were selected.",
-                messages.WARNING,
-            )
-            return
-        for tenant_id in tenant_ids:
-            transaction.on_commit(
-                lambda tenant_id=tenant_id: delete_tenant_admin_task.delay(tenant_id)
-            )
-        self.message_user(
-            request,
-            f"Queued admin frontend deletion for {len(tenant_ids)} tenant(s).",
-        )
-
     def get_urls(self):
         urls = super().get_urls()
         custom_urls = [
+            path(
+                "<path:object_id>/provision-sites/",
+                self.admin_site.admin_view(self.provision_sites),
+                name="tenants_tenantsite_provision_sites",
+            ),
             path(
                 "<path:object_id>/manage-cms/",
                 self.admin_site.admin_view(self.manage_cms),
@@ -608,18 +708,51 @@ class TenantSiteAdmin(admin.ModelAdmin):
                 self.admin_site.admin_view(self.cms_hub),
                 name="tenants_tenantsite_cms_hub",
             ),
-            path(
-                "<path:object_id>/redeploy/",
-                self.admin_site.admin_view(self.redeploy_admin_frontend),
-                name="tenants_tenantsite_redeploy",
-            ),
-            path(
-                "<path:object_id>/delete-deployment/",
-                self.admin_site.admin_view(self.delete_admin_frontend),
-                name="tenants_tenantsite_delete_deployment",
-            ),
         ]
         return custom_urls + urls
+
+    def _provision_now(self, request, tenant):
+        from .tasks import provision_tenant_task
+
+        try:
+            result = provision_tenant_task.run(tenant.pk)
+        except Exception as exc:
+            self.message_user(
+                request,
+                f"Site provisioning failed for {tenant.name}: {exc}",
+                messages.ERROR,
+            )
+            return False
+        self.message_user(
+            request,
+            f"Public and admin sites are ready: {result['site_url']} and {result['admin_url']}",
+            messages.SUCCESS,
+        )
+        return True
+
+    @admin.action(description="Provision or repair public and admin sites")
+    def provision_selected_sites(self, request, queryset):
+        completed = sum(
+            self._provision_now(request, tenant) for tenant in queryset
+        )
+        if completed:
+            self.message_user(
+                request,
+                f"Provisioned or repaired {completed} tenant(s).",
+                messages.SUCCESS,
+            )
+
+    def provision_sites(self, request, object_id):
+        tenant = self.get_object(request, object_id)
+        if tenant is None:
+            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
+        if not self.has_change_permission(request, tenant):
+            raise PermissionDenied
+        if request.method == "POST":
+            self._provision_now(request, tenant)
+        return HttpResponseRedirect(
+            reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
+        )
 
     def manage_cms(self, request, object_id):
         tenant = self.get_object(request, object_id)
@@ -701,62 +834,6 @@ class TenantSiteAdmin(admin.ModelAdmin):
         for tenant in queryset:
             self.delete_model(request, tenant)
 
-    def redeploy_admin_frontend(self, request, object_id):
-        tenant = self.get_object(request, object_id)
-        if tenant is None:
-            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
-        if not self.has_change_permission(request, tenant):
-            raise PermissionDenied
-        if request.method != "POST":
-            return HttpResponseRedirect(
-                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
-            )
-        transaction.on_commit(lambda: self._queue_redeployment(tenant.pk))
-        self.message_user(
-            request, f"Queued admin frontend redeployment for {tenant.name}."
-        )
-        return HttpResponseRedirect(
-            reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
-        )
-
-    def delete_admin_frontend(self, request, object_id):
-        tenant = self.get_object(request, object_id)
-        if tenant is None:
-            return HttpResponseRedirect(reverse("admin:tenants_tenantsite_changelist"))
-        if not self.has_change_permission(request, tenant):
-            raise PermissionDenied
-        if request.method != "POST":
-            return HttpResponseRedirect(
-                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
-            )
-        if not tenant.admin_frontend_url:
-            self.message_user(
-                request,
-                f"{tenant.name} has no active deployment to delete.",
-                messages.WARNING,
-            )
-            return HttpResponseRedirect(
-                reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
-            )
-        transaction.on_commit(lambda: self._queue_deletion(tenant.pk))
-        self.message_user(request, f"Queued admin frontend deletion for {tenant.name}.")
-        return HttpResponseRedirect(
-            reverse("admin:tenants_tenantsite_change", args=(tenant.pk,))
-        )
-
-    @staticmethod
-    def _queue_redeployment(tenant_id):
-        from .tasks import redeploy_tenant_admin_task
-
-        redeploy_tenant_admin_task.delay(tenant_id)
-
-    @staticmethod
-    def _queue_deletion(tenant_id):
-        from .tasks import delete_tenant_admin_task
-
-        delete_tenant_admin_task.delay(tenant_id)
-
-
 @admin.register(DeploymentLog)
 class DeploymentLogAdmin(admin.ModelAdmin):
     list_display = ("tenant", "status", "created_at")
@@ -769,3 +846,10 @@ class DeploymentLogAdmin(admin.ModelAdmin):
         "created_at",
         "updated_at",
     )
+
+
+@admin.register(TenantDomain)
+class TenantDomainAdmin(admin.ModelAdmin):
+    list_display = ("hostname", "tenant", "kind", "is_primary", "is_verified")
+    list_filter = ("kind", "is_primary", "is_verified")
+    search_fields = ("hostname", "tenant__name", "tenant__tenant_key")

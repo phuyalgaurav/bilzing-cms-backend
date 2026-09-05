@@ -1,26 +1,34 @@
 import json
 from base64 import b64decode
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from django.core import mail
+from django.core import signing
+from django.contrib.auth.hashers import make_password
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
+from rest_framework.exceptions import ValidationError
 
 from apps.users.models import CustomUser
 from config.r2 import normalize_r2_endpoint
 
-from .admin import TenantSiteAdmin, TenantSiteAdminForm
+from .admin import MODULE_GROUPS, TenantSiteAdmin, TenantSiteAdminForm
 from .context import get_current_tenant_key
-from .models import TenantSite, tenant_branding_upload_path
-from .modules import BASE_MODULES, configuration_payload, resolve_modules
+from .models import TenantDomain, TenantSite, tenant_branding_upload_path
+from .modules import BASE_MODULES, MODULE_CATALOG, configuration_payload, resolve_modules
 from .presentation import normalized_sidebar_navigation
 from .storage import TenantBrandingStorage
 from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
+from .site_manifest import (
+    _configured_feature_pages,
+    _navigation_with_feature_pages,
+    _section_list,
+)
+from .cache_invalidation import notify_shared_consumer_cache
 
 
 class R2ConfigurationTests(SimpleTestCase):
@@ -45,6 +53,162 @@ class R2ConfigurationTests(SimpleTestCase):
             normalize_r2_endpoint("https://storage.example.com/s3", "bilzing"),
             "https://storage.example.com/s3",
         )
+
+    def test_runtime_urls_use_the_shared_local_ports_without_storing_them(self):
+        from .domains import runtime_url
+
+        self.assertEqual(
+            runtime_url("gaurav.demo.localhost", local_port=3000),
+            "http://gaurav.demo.localhost:3000",
+        )
+        self.assertEqual(
+            runtime_url("gaurav.admin.localhost", local_port=3002),
+            "http://gaurav.admin.localhost:3002",
+        )
+        self.assertEqual(
+            runtime_url("gaurav.demo.bilzing.com", local_port=3000),
+            "https://gaurav.demo.bilzing.com",
+        )
+
+
+class SharedConsumerCacheInvalidationTests(SimpleTestCase):
+    @override_settings(
+        SHARED_CONSUMER_REVALIDATE_URL="https://consumer.example/api/revalidate",
+        SHARED_CONSUMER_REVALIDATE_SECRET="test-secret",
+        SHARED_CONSUMER_REVALIDATE_TIMEOUT=1.5,
+    )
+    @patch("apps.tenants.cache_invalidation.requests.post")
+    def test_revalidation_is_tenant_scoped_and_authenticated(self, post):
+        post.return_value.raise_for_status.return_value = None
+
+        result = notify_shared_consumer_cache(
+            "example", hostnames=["example.demo.bilzing.com"]
+        )
+
+        self.assertTrue(result)
+        post.assert_called_once_with(
+            "https://consumer.example/api/revalidate",
+            headers={"Authorization": "Bearer test-secret"},
+            json={
+                "tenant_key": "example",
+                "hostnames": ["example.demo.bilzing.com"],
+            },
+            timeout=1.5,
+        )
+
+    @override_settings(
+        SHARED_CONSUMER_REVALIDATE_URL="",
+        SHARED_CONSUMER_REVALIDATE_SECRET="",
+    )
+    @patch("apps.tenants.cache_invalidation.requests.post")
+    def test_revalidation_is_optional_when_not_configured(self, post):
+        self.assertFalse(notify_shared_consumer_cache("example", hostnames=[]))
+        post.assert_not_called()
+
+
+class PublicSiteFeatureTests(SimpleTestCase):
+    def test_every_visitor_page_uses_a_real_public_module_capability(self):
+        from apps.cms.module_api import MODULE_APIS
+        from apps.cms.public_site import PUBLIC_SITE_FEATURES
+
+        self.assertEqual(len(PUBLIC_SITE_FEATURES), 37)
+        self.assertEqual(
+            len({feature.path for feature in PUBLIC_SITE_FEATURES}),
+            len(PUBLIC_SITE_FEATURES),
+        )
+        for feature in PUBLIC_SITE_FEATURES:
+            contract = MODULE_APIS[feature.module]
+            if feature.read:
+                self.assertIn(feature.read, contract.public_read)
+            if feature.create:
+                self.assertIn(feature.create, contract.public_create)
+            self.assertTrue(feature.read or feature.create)
+
+    def test_feature_catalog_respects_page_visibility_and_copy(self):
+        from apps.cms.public_site import public_site_feature_payloads
+
+        tenant = SimpleNamespace(
+            enabled_modules=["service_catalog"], public_capabilities={}
+        )
+        features = public_site_feature_payloads(
+            tenant,
+            {
+                "pages": {
+                    "/services": {
+                        "title": "What we do",
+                        "description": "Choose a service.",
+                        "show_read": False,
+                    },
+                    "/services/categories": {"enabled": False},
+                }
+            },
+            include_unavailable=True,
+        )
+
+        services = next(item for item in features if item["path"] == "/services")
+        categories = next(
+            item for item in features if item["path"] == "/services/categories"
+        )
+        self.assertEqual(services["title"], "What we do")
+        self.assertEqual(services["description"], "Choose a service.")
+        self.assertFalse(services["showRead"])
+        self.assertFalse(categories["enabled"])
+
+    def test_nested_feature_configuration_becomes_a_manifest_page(self):
+        feature = {
+            "path": "/products/categories",
+            "title": "Shop by category",
+            "description": "Find the right collection.",
+        }
+        pages = _configured_feature_pages(
+            [feature],
+            {
+                "pages": {
+                    "/products/categories": {
+                        "sections": [
+                            {
+                                "id": "category-intro",
+                                "type": "rich_text",
+                                "body": "A configured introduction.",
+                            }
+                        ]
+                    }
+                }
+            },
+            {},
+            set(),
+        )
+
+        self.assertEqual(pages[0]["path"], "/products/categories")
+        self.assertEqual(pages[0]["title"], "Shop by category")
+        self.assertEqual(pages[0]["sections"][0]["id"], "category-intro")
+
+    def test_feature_pages_are_in_navigation_by_default_and_can_be_hidden(self):
+        features = [
+            {"path": "/services", "title": "What we do"},
+            {"path": "/services/categories", "title": "Service categories"},
+        ]
+        layout = {
+            "pages": {
+                "/services": {
+                    "navigation_label": "Services",
+                },
+                "/services/categories": {"show_in_navigation": False},
+            }
+        }
+
+        navigation = _navigation_with_feature_pages(
+            {"main": [{"label": "Home", "href": "/"}]}, features, layout
+        )
+        repeated = _navigation_with_feature_pages(navigation, features, layout)
+
+        self.assertEqual(
+            navigation["main"][-1], {"label": "Services", "href": "/services"}
+        )
+        self.assertNotIn(
+            "/services/categories", {item["href"] for item in navigation["main"]}
+        )
+        self.assertEqual(repeated, navigation)
 
 
 class TenantCleanupTests(SimpleTestCase):
@@ -71,6 +235,128 @@ class ModuleConfigurationTests(TestCase):
                 domain=f"{tenant_key}.example.com",
                 admin_email=f"owner@{tenant_key}.example.com",
             )
+
+    @override_settings(SHARED_FRONTEND_BASE_DOMAIN="localhost")
+    @patch("apps.tenants.tasks.provision_tenant_task.delay")
+    def test_model_generates_unique_internal_slugs_and_local_domains(self, provision):
+        with self.captureOnCommitCallbacks(execute=True):
+            first = TenantSite.objects.create(
+                name="My New Shop",
+                admin_email="first@example.com",
+            )
+            second = TenantSite.objects.create(
+                name="My New Shop",
+                admin_email="second@example.com",
+            )
+
+        self.assertEqual(first.tenant_key, "my-new-shop")
+        self.assertEqual(first.domain, "my-new-shop.demo.localhost")
+        self.assertEqual(second.tenant_key, "my-new-shop-2")
+        self.assertEqual(second.domain, "my-new-shop-2.demo.localhost")
+        self.assertEqual(provision.call_count, 2)
+
+    @override_settings(
+        SHARED_CONSUMER_REVALIDATE_URL="https://consumer.example/api/revalidate",
+        SHARED_CONSUMER_REVALIDATE_SECRET="test-secret",
+    )
+    @patch("apps.tenants.cache_invalidation.requests.post")
+    def test_deleted_domain_expires_its_previous_hostname(self, post):
+        post.return_value.raise_for_status.return_value = None
+        tenant = self._tenant("removed-domain")
+        domain = TenantDomain.objects.create(
+            tenant=tenant,
+            hostname="removed.demo.bilzing.com",
+            kind=TenantDomain.DEMO,
+            is_verified=True,
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            domain.delete()
+
+        self.assertEqual(
+            post.call_args.kwargs["json"]["hostnames"],
+            ["removed.demo.bilzing.com"],
+        )
+
+    def test_shared_runtime_manifest_resolves_only_verified_public_domains(self):
+        tenant = self._tenant("manifest-tenant")
+        TenantDomain.objects.create(
+            tenant=tenant,
+            hostname="Manifest-Tenant.demo.bilzing.com:443.",
+            kind=TenantDomain.DEMO,
+            is_primary=True,
+            is_verified=True,
+        )
+        with patch(
+            "apps.cms.views.build_site_manifest",
+            return_value={"site": {"tenant_key": tenant.tenant_key, "canonical_domain": "manifest-tenant.demo.bilzing.com"}},
+        ):
+            response = self.client.get(
+                "/api/v1/public/site-manifest/",
+                {"hostname": "manifest-tenant.demo.bilzing.com"},
+            )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["site"]["tenant_key"], tenant.tenant_key)
+        self.assertEqual(
+            response.json()["site"]["canonical_domain"],
+            "manifest-tenant.demo.bilzing.com",
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/public/site-manifest/", {"hostname": "unknown.demo.bilzing.com"}
+            ).status_code,
+            404,
+        )
+
+    def test_password_site_requires_and_accepts_a_signed_access_grant(self):
+        tenant = self._tenant("password-site")
+        tenant.site_access = "password_protected"
+        tenant.site_password_hash = make_password("Local-password-91")
+        tenant.save(update_fields=["site_access", "site_password_hash"])
+        TenantDomain.objects.create(tenant=tenant, hostname="password.localhost", kind=TenantDomain.DEMO, is_verified=True)
+        url = "/api/v1/public/site-manifest/?hostname=password.localhost"
+        self.assertEqual(self.client.get(url).status_code, 403)
+        denied = self.client.post("/api/v1/public/site-access/", {"hostname": "password.localhost", "password": "wrong"}, content_type="application/json")
+        self.assertEqual(denied.status_code, 403)
+        granted = self.client.post("/api/v1/public/site-access/", {"hostname": "password.localhost", "password": "Local-password-91"}, content_type="application/json")
+        self.assertEqual(granted.status_code, 200)
+        with patch("apps.cms.views.build_site_manifest", return_value={"site": {"tenant_key": tenant.tenant_key}}):
+            response = self.client.get(url, HTTP_X_SITE_ACCESS=granted.json()["access_token"])
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("private", response["Cache-Control"])
+        self.assertIn("no-store", response["Cache-Control"])
+
+    def test_preview_token_can_read_restricted_draft_manifest(self):
+        tenant = self._tenant("preview-site")
+        tenant.site_access = "invite_only"
+        tenant.save(update_fields=["site_access"])
+        TenantDomain.objects.create(tenant=tenant, hostname="preview.localhost", kind=TenantDomain.DEMO, is_verified=True)
+        token = signing.dumps({"tenant_key": tenant.tenant_key}, salt="site-preview")
+        with patch("apps.cms.views.build_site_manifest", return_value={"preview": True}) as build:
+            response = self.client.get("/api/v1/public/site-manifest/", {"hostname": "preview.localhost", "preview": token})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("private", response["Cache-Control"])
+        self.assertIn("no-store", response["Cache-Control"])
+        build.assert_called_once_with(tenant, preview=True)
+
+    def test_hero_configuration_is_merged_into_the_home_section(self):
+        page = Mock(slug="home", content={})
+        source = '<h1>Exact source</h1><script>window.ran = true</script>'
+        sections = _section_list(page, {"pages": {"/": {"sections": [{"id": "hero", "type": "hero"}]}}}, {"mode": "custom", "title": "Draft hero", "source": source, "height": 640})
+        self.assertEqual(sections[0]["type"], "custom_hero")
+        self.assertEqual(sections[0]["title"], "Draft hero")
+        self.assertEqual(sections[0]["props"]["source"], source)
+        self.assertEqual(sections[0]["props"]["height"], 640)
+
+    def test_hero_configuration_rejects_unsafe_bundle_urls(self):
+        from apps.cms.views import SiteBuilderView
+        with self.assertRaises(ValidationError):
+            SiteBuilderView._validate_hero({"mode": "custom", "bundle_url": "javascript:alert(1)", "height": 520})
+
+    def test_hero_configuration_rejects_source_larger_than_250_kb(self):
+        from apps.cms.views import SiteBuilderView
+        with self.assertRaises(ValidationError):
+            SiteBuilderView._validate_hero({"mode": "custom", "source": "x" * 250_001, "height": 520})
 
     def test_manage_cms_opens_the_full_tenant_scoped_admin_index(self):
         operator = CustomUser.objects.create_superuser(
@@ -114,22 +400,26 @@ class ModuleConfigurationTests(TestCase):
         self.client.force_login(operator)
 
         with (
-            patch("apps.tenants.tasks.provision_tenant_task.delay") as provision,
+            patch(
+                "apps.tenants.tasks.provision_tenant_task.run",
+                return_value={
+                    "site_url": "https://credential-tenant.demo.bilzing.com",
+                    "admin_url": "https://credential-tenant.admin.bilzing.com",
+                },
+            ) as provision,
             self.captureOnCommitCallbacks(execute=True),
         ):
             response = self.client.post(
                 reverse("admin:tenants_tenantsite_add"),
                 {
                     "name": "Credential Tenant",
-                    "tenant_key": "credential-tenant",
-                    "domain": "credential.example.com",
+                    "domain": "",
                     "admin_email": "owner@credential.example.com",
                     "admin_password": "A9!River-Cobalt-Quartz-726",
                     "confirm_admin_password": "A9!River-Cobalt-Quartz-726",
                     "module_preset": "general_business",
                     "enabled_modules": ["blog"],
                     "seed_dummy_data": "on",
-                    "provision_admin_frontend": "on",
                     "admin_theme": json.dumps(default_admin_theme()),
                     "is_active": "on",
                     "_save": "Save",
@@ -141,8 +431,35 @@ class ModuleConfigurationTests(TestCase):
         owner = CustomUser.objects.get(email=tenant.admin_email)
         self.assertTrue(owner.check_password("A9!River-Cobalt-Quartz-726"))
         self.assertFalse(owner.is_staff)
+        self.assertEqual(tenant.tenant_key, "credential-tenant")
+        self.assertEqual(tenant.domain, "credential-tenant.demo.bilzing.com")
         provision.assert_called_once_with(tenant.pk)
         self.assertEqual(len(mail.outbox), 0)
+
+    def test_tenant_creation_form_has_no_tenant_key_and_domain_is_optional(self):
+        form = TenantSiteAdminForm()
+
+        self.assertNotIn("tenant_key", form.fields)
+        self.assertFalse(form.fields["domain"].required)
+
+    @patch("apps.tenants.tasks.provision_tenant_task.run")
+    def test_provision_repair_button_runs_the_canonical_flow(self, provision):
+        provision.return_value = {
+            "site_url": "https://managed-tenant.demo.bilzing.com",
+            "admin_url": "https://managed-tenant.admin.bilzing.com",
+        }
+        operator = CustomUser.objects.create_superuser(
+            "provisioner@example.com", "Operator-password-726!"
+        )
+        tenant = self._tenant()
+        self.client.force_login(operator)
+
+        response = self.client.post(
+            reverse("admin:tenants_tenantsite_provision_sites", args=(tenant.pk,))
+        )
+
+        self.assertEqual(response.status_code, 302)
+        provision.assert_called_once_with(tenant.pk)
 
     def test_preset_is_customizable_but_base_modules_are_mandatory(self):
         selection = resolve_modules("hotel", ["booking", "reviews"])
@@ -158,6 +475,12 @@ class ModuleConfigurationTests(TestCase):
 
         for preset in payload["presets"].values():
             self.assertLessEqual(set(preset["modules"]), known)
+
+    def test_humane_admin_groups_cover_every_module_once(self):
+        grouped = [module for group in MODULE_GROUPS for module in group["modules"]]
+
+        self.assertEqual(len(grouped), len(set(grouped)))
+        self.assertEqual(set(grouped), set(MODULE_CATALOG))
 
     def test_django_admin_form_saves_only_checked_and_base_modules(self):
         form = TenantSiteAdminForm(
@@ -188,7 +511,14 @@ class ModuleConfigurationTests(TestCase):
         )
         self.assertIn("orders", presets["restaurant"])
         self.assertIn("tenants/admin/tenant_modules.js", str(form.media))
-        self.assertIn("visual2", str(form.media))
+        self.assertIn("humane1", str(form.media))
+        preset_widget = form.fields["module_preset"].widget
+        groups = json.loads(preset_widget.attrs["data-module-groups"])
+        descriptions = json.loads(preset_widget.attrs["data-module-descriptions"])
+        details = json.loads(preset_widget.attrs["data-preset-details"])
+        self.assertEqual(groups[0]["label"], "Website essentials")
+        self.assertIn("checkout", descriptions["orders"].lower())
+        self.assertEqual(details["restaurant"]["label"], "Restaurant")
         sidebar_widget = form.fields["sidebar_navigation"].widget
         self.assertIn("tenant-sidebar-source", sidebar_widget.attrs["class"])
         self.assertEqual(
@@ -402,422 +732,6 @@ class ModuleConfigurationTests(TestCase):
         tenant.refresh_from_db()
         self.assertEqual(tenant.admin_theme["primary_color"], "#d4ff00")
         self.assertEqual(tenant.admin_theme["brand_name"], "JSON-controlled admin")
-
-
-@override_settings(
-    VERCEL_TOKEN="token",
-    VERCEL_TEAM_ID="team_1",
-    VERCEL_PROJECT_PREFIX="cms",
-    ADMIN_PANEL_REPOSITORY="123456789",
-)
-class VercelServiceTests(SimpleTestCase):
-    def test_admin_domain_is_namespaced_below_the_public_site_domain(self):
-        from .services.admin_frontend import admin_domain_for
-
-        self.assertEqual(
-            admin_domain_for("ganapati-bakers.bilzing.com", "ganapati-bakers"),
-            "admin.ganapati-bakers.bilzing.com",
-        )
-        self.assertEqual(
-            admin_domain_for("admin.ganapati-bakers.bilzing.com", "ganapati-bakers"),
-            "admin.ganapati-bakers.bilzing.com",
-        )
-
-    @override_settings(CLOUDFLARE_ZONE_NAME="bilzing.com")
-    def test_admin_domain_falls_back_to_bilzing_for_bare_or_external_domains(self):
-        from .services.admin_frontend import admin_domain_for
-
-        self.assertEqual(
-            admin_domain_for("ankit-sports", "ankit-sports"),
-            "admin.ankit-sports.bilzing.com",
-        )
-        self.assertEqual(
-            admin_domain_for("ankit-sports.example.com", "ankit-sports"),
-            "admin.ankit-sports.bilzing.com",
-        )
-
-    @override_settings(ADMIN_PANEL_DEPLOYMENT_MODE="vercel")
-    @patch("apps.tenants.services.admin_frontend.deploy_tenant_admin_to_vercel")
-    def test_new_deployment_uses_dedicated_admin_subdomain(self, deploy):
-        from .services.admin_frontend import deploy_tenant_admin
-
-        deploy.return_value = {
-            "url": "https://admin.ganapati-bakers.bilzing.com",
-            "domain": "admin.ganapati-bakers.bilzing.com",
-        }
-        tenant = Mock(
-            tenant_key="ganapati-bakers",
-            domain="ganapati-bakers.bilzing.com",
-            admin_theme={},
-            module_preset="restaurant",
-            enabled_modules=BASE_MODULES,
-        )
-
-        result = deploy_tenant_admin(tenant)
-
-        self.assertEqual(result["provider"], "vercel")
-        self.assertEqual(
-            deploy.call_args.args[-1],
-            "admin.ganapati-bakers.bilzing.com",
-        )
-
-    @override_settings(
-        ADMIN_PANEL_DEPLOYMENT_MODE="vercel", CLOUDFLARE_ZONE_NAME="bilzing.com"
-    )
-    @patch("apps.tenants.services.admin_frontend.deploy_tenant_admin_to_vercel")
-    def test_deployment_uses_bilzing_fallback_for_a_bare_tenant_domain(self, deploy):
-        from .services.admin_frontend import deploy_tenant_admin
-
-        deploy.return_value = {
-            "url": "https://admin.ankit-sports.bilzing.com",
-            "domain": "admin.ankit-sports.bilzing.com",
-        }
-        tenant = Mock(
-            tenant_key="ankit-sports",
-            domain="ankit-sports",
-            admin_theme={},
-            module_preset="retail",
-            enabled_modules=BASE_MODULES,
-        )
-
-        deploy_tenant_admin(tenant)
-
-        self.assertEqual(
-            deploy.call_args.args[-1], "admin.ankit-sports.bilzing.com"
-        )
-
-    @patch("apps.tenants.services.admin_frontend.delete_tenant_admin_from_vercel")
-    def test_deletion_uses_the_domain_recorded_by_the_deployment(self, delete):
-        from .services.admin_frontend import delete_tenant_admin
-
-        tenant = Mock(
-            tenant_key="acme",
-            domain="new.example.com",
-            admin_deployment_domain="deployed.example.com",
-            admin_deployment_provider="vercel",
-        )
-
-        delete_tenant_admin(tenant)
-
-        delete.assert_called_once_with("acme", "deployed.example.com")
-
-    @patch("apps.tenants.services.admin_frontend.delete_tenant_admin_from_vercel")
-    def test_deletion_fallback_never_targets_the_public_site_domain(self, delete):
-        from .services.admin_frontend import delete_tenant_admin
-
-        tenant = Mock(
-            tenant_key="acme",
-            domain="acme.bilzing.com",
-            admin_deployment_domain="",
-            admin_deployment_provider="vercel",
-        )
-
-        delete_tenant_admin(tenant)
-
-        delete.assert_called_once_with("acme", "admin.acme.bilzing.com")
-
-    @override_settings(ADMIN_PANEL_REPOSITORY="phuyalgaurav/bilzing-cms-admin")
-    @patch("apps.tenants.services.vercel.requests.post")
-    @patch("apps.tenants.services.vercel.requests.get")
-    def test_rejects_a_repository_slug_before_provisioning(self, get, post):
-        from .services.vercel import (
-            VercelConfigurationError,
-            deploy_tenant_admin_to_vercel,
-        )
-
-        with self.assertRaisesMessage(
-            VercelConfigurationError,
-            "must be the numeric GitHub repository ID",
-        ):
-            deploy_tenant_admin_to_vercel(
-                "acme",
-                "https://api.example.com",
-                {},
-                "general_business",
-                BASE_MODULES,
-                "acme.example.com",
-            )
-
-        get.assert_not_called()
-        post.assert_not_called()
-
-    @patch("apps.tenants.services.vercel.requests.post")
-    @patch("apps.tenants.services.vercel.requests.get")
-    def test_creates_project_upserts_environment_then_deploys(self, get, post):
-        from .services.vercel import deploy_tenant_admin_to_vercel
-
-        missing = Mock(status_code=404)
-        project = Mock(status_code=200)
-        project.json.return_value = {"id": "prj_tenant"}
-        environment = Mock(status_code=200)
-        domain = Mock(status_code=201)
-        deployment = Mock(status_code=200)
-        deployment.json.return_value = {
-            "id": "dpl_1",
-            "url": "cms-acme.vercel.app",
-        }
-        get.return_value = missing
-        post.side_effect = [project, environment, domain, deployment]
-
-        result = deploy_tenant_admin_to_vercel(
-            "acme",
-            "https://api.example.com",
-            {"brand_name": "Acme", "primary_color": "#123456"},
-            "retail",
-            [*BASE_MODULES, "product_catalog", "orders"],
-            "acme.example.com",
-        )
-
-        self.assertEqual(result["url"], "https://cms-acme.vercel.app")
-        env_call = post.call_args_list[1]
-        self.assertEqual(env_call.kwargs["params"]["upsert"], "true")
-        self.assertEqual(
-            {item["key"] for item in env_call.kwargs["json"]},
-            {
-                "NEXT_PUBLIC_TENANT_KEY",
-                "NEXT_PUBLIC_API_URL",
-                "NEXT_PUBLIC_ADMIN_THEME",
-                "NEXT_PUBLIC_MODULE_PRESET",
-                "NEXT_PUBLIC_ENABLED_MODULES",
-            },
-        )
-        environment_values = {
-            item["key"]: item["value"] for item in env_call.kwargs["json"]
-        }
-        self.assertEqual(environment_values["NEXT_PUBLIC_MODULE_PRESET"], "retail")
-        self.assertEqual(
-            json.loads(environment_values["NEXT_PUBLIC_ENABLED_MODULES"]),
-            [*BASE_MODULES, "product_catalog", "orders"],
-        )
-        domain_call = post.call_args_list[2]
-        self.assertEqual(domain_call.kwargs["json"], {"name": "acme.example.com"})
-        deployment_call = post.call_args_list[3]
-        self.assertNotIn("env", deployment_call.kwargs["json"])
-        self.assertEqual(deployment_call.kwargs["json"]["project"], "prj_tenant")
-        self.assertEqual(deployment_call.kwargs["json"]["target"], "production")
-        self.assertEqual(deployment_call.kwargs["json"]["gitSource"]["ref"], "main")
-
-    @patch("apps.tenants.services.vercel.configure_tenant_domain")
-    @patch("apps.tenants.services.vercel.requests.post")
-    @patch("apps.tenants.services.vercel.requests.get")
-    def test_uses_the_cloudflare_custom_domain_as_the_tenant_url(
-        self, get, post, configure_dns
-    ):
-        from .services.vercel import deploy_tenant_admin_to_vercel
-
-        configure_dns.return_value = {"status": "created", "zone": "example.com"}
-        existing_project = Mock(status_code=200)
-        existing_project.json.return_value = {"id": "prj_tenant"}
-        environment = Mock(status_code=200)
-        domain = Mock(status_code=201)
-        domain.content = b"{}"
-        domain.json.return_value = {}
-        deployment = Mock(status_code=200)
-        deployment.json.return_value = {"id": "dpl_1", "url": "cms-acme.vercel.app"}
-        get.return_value = existing_project
-        post.side_effect = [environment, domain, deployment]
-
-        result = deploy_tenant_admin_to_vercel(
-            "acme",
-            "https://api.example.com",
-            {},
-            "general_business",
-            BASE_MODULES,
-            "admin.example.com",
-        )
-
-        self.assertEqual(result["url"], "https://admin.example.com")
-        self.assertEqual(result["deployment_url"], "https://cms-acme.vercel.app")
-        self.assertEqual(result["domain"], "admin.example.com")
-
-    @patch("apps.tenants.services.vercel.configure_tenant_domain")
-    @patch("apps.tenants.services.vercel.requests.post")
-    @patch("apps.tenants.services.vercel.requests.get")
-    def test_fails_after_deploying_but_does_not_publish_a_broken_domain(
-        self, get, post, configure_dns
-    ):
-        from .services.vercel import (
-            VercelConfigurationError,
-            deploy_tenant_admin_to_vercel,
-        )
-
-        existing_project = Mock(status_code=200)
-        existing_project.json.return_value = {"id": "prj_tenant"}
-        environment = Mock(status_code=200)
-        domain = Mock(status_code=201, content=b"{}")
-        domain.json.return_value = {}
-        deployment = Mock(status_code=200, ok=True)
-        deployment.json.return_value = {
-            "id": "dpl_1",
-            "url": "cms-acme.vercel.app",
-        }
-        get.return_value = existing_project
-        post.side_effect = [environment, domain, deployment]
-        configure_dns.return_value = {"status": "error", "message": "zone unavailable"}
-
-        with self.assertRaisesMessage(VercelConfigurationError, "zone unavailable"):
-            deploy_tenant_admin_to_vercel(
-                "acme",
-                "https://api.example.com",
-                {},
-                "general_business",
-                BASE_MODULES,
-                "admin.example.com",
-            )
-
-        self.assertEqual(post.call_count, 3)
-
-    @patch("apps.tenants.services.vercel.remove_tenant_domain")
-    @patch("apps.tenants.services.vercel.requests.delete")
-    def test_deployment_deletion_detaches_domain_before_project_and_dns(
-        self, delete, remove_dns
-    ):
-        from .services.vercel import delete_tenant_admin_from_vercel
-
-        detached = Mock(status_code=204)
-        deleted_project = Mock(status_code=204)
-        delete.side_effect = [detached, deleted_project]
-        remove_dns.return_value = {"status": "deleted"}
-
-        result = delete_tenant_admin_from_vercel("acme", "admin.example.com")
-
-        self.assertEqual(result["domain"], "deleted")
-        self.assertEqual(result["project"], "deleted")
-        self.assertEqual(result["dns"], {"status": "deleted"})
-        self.assertIn(
-            "/v9/projects/cms-acme/domains/admin.example.com",
-            delete.call_args_list[0].args[0],
-        )
-        self.assertIn("/v9/projects/cms-acme", delete.call_args_list[1].args[0])
-
-    @patch("apps.tenants.services.vercel.configure_tenant_domain")
-    @patch("apps.tenants.services.vercel._add_project_domain")
-    @patch("apps.tenants.services.vercel._upsert_environment")
-    @patch("apps.tenants.services.vercel._ensure_project")
-    @patch("apps.tenants.services.vercel.requests.post")
-    def test_explains_missing_vercel_github_access(self, post, *_):
-        from .services.vercel import (
-            VercelConfigurationError,
-            deploy_tenant_admin_to_vercel,
-        )
-
-        deployment = Mock(status_code=400)
-        deployment.ok = False
-        deployment.text = '{"error":{"code":"incorrect_git_source_info"}}'
-        post.return_value = deployment
-
-        with self.assertRaisesMessage(
-            VercelConfigurationError,
-            "Vercel cannot access the configured GitHub repository",
-        ):
-            deploy_tenant_admin_to_vercel(
-                "acme",
-                "https://api.example.com",
-                {},
-                "general_business",
-                BASE_MODULES,
-                "acme.example.com",
-            )
-
-
-class LocalAdminServiceTests(SimpleTestCase):
-    @patch("apps.tenants.services.local_admin.time.sleep")
-    @patch("apps.tenants.services.local_admin.subprocess.Popen")
-    @patch("apps.tenants.services.local_admin._install_dependencies")
-    @patch("apps.tenants.services.local_admin._available_port", return_value=3042)
-    def test_copies_one_source_repo_and_starts_configured_instance(
-        self, available_port, install, popen, sleep
-    ):
-        process = Mock(pid=4210)
-        process.poll.return_value = None
-        popen.return_value = process
-
-        with TemporaryDirectory() as temporary_directory:
-            root = Path(temporary_directory)
-            source = root / "canonical-admin"
-            deployments = root / "deployments"
-            source.mkdir()
-            (source / "package.json").write_text("{}", encoding="utf-8")
-            (source / "app.tsx").write_text("export default {};", encoding="utf-8")
-            (source / ".git").mkdir()
-
-            with override_settings(
-                ADMIN_PANEL_TEMPLATE_DIR=str(source),
-                ADMIN_PANEL_DEPLOYMENTS_DIR=str(deployments),
-                ADMIN_PANEL_LOCAL_HOST="localhost",
-                ADMIN_PANEL_LOCAL_DEV_COMMAND=(
-                    "npm run dev -- --hostname 0.0.0.0 --port {port}"
-                ),
-            ):
-                from .services.local_admin import deploy_tenant_admin_locally
-
-                result = deploy_tenant_admin_locally(
-                    "acme",
-                    "http://localhost:8000",
-                    "http://web:8000",
-                    {"brand_name": "Acme"},
-                    "portfolio",
-                    [*BASE_MODULES, "gallery"],
-                )
-
-            workspace = deployments / "acme"
-            self.assertEqual(result["url"], "http://localhost:3042")
-            self.assertTrue((workspace / "app.tsx").is_file())
-            self.assertFalse((workspace / ".git").exists())
-            config = json.loads(
-                (workspace / "tenant-admin-config.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(config["theme"]["brand_name"], "Acme")
-            self.assertEqual(config["module_preset"], "portfolio")
-            self.assertEqual(config["enabled_modules"], [*BASE_MODULES, "gallery"])
-            environment = (workspace / ".env.local").read_text(encoding="utf-8")
-            self.assertIn("NEXT_PUBLIC_MODULE_PRESET=portfolio", environment)
-            self.assertIn("CMS_API_INTERNAL_URL=http://web:8000", environment)
-            install.assert_called_once_with(workspace.resolve())
-            popen.assert_called_once()
-
-    @patch("apps.tenants.services.local_admin._stop_admin_process", return_value=True)
-    def test_deletes_local_workspace_after_stopping_process(self, stop):
-        with TemporaryDirectory() as temporary_directory:
-            deployments = Path(temporary_directory)
-            workspace = deployments / "acme"
-            workspace.mkdir()
-            (workspace / "package.json").write_text("{}", encoding="utf-8")
-
-            with override_settings(ADMIN_PANEL_DEPLOYMENTS_DIR=str(deployments)):
-                from .services.local_admin import delete_tenant_admin_locally
-
-                result = delete_tenant_admin_locally("acme")
-
-            self.assertEqual(result, {"status": "deleted", "stopped": True})
-            self.assertFalse(workspace.exists())
-            stop.assert_called_once_with(workspace.resolve())
-
-    @patch("apps.tenants.services.local_admin._start_admin_process")
-    @patch("apps.tenants.services.local_admin.socket.socket")
-    def test_restores_saved_admin_on_its_existing_port(self, socket_factory, start):
-        socket_factory.return_value.__enter__.return_value.connect_ex.return_value = 1
-
-        with TemporaryDirectory() as temporary_directory:
-            deployments = Path(temporary_directory)
-            workspace = deployments / "acme"
-            workspace.mkdir()
-            (workspace / "package.json").write_text("{}", encoding="utf-8")
-            (workspace / ".env.local").write_text(
-                "NEXT_PUBLIC_TENANT_KEY=acme\n", encoding="utf-8"
-            )
-
-            with override_settings(
-                ADMIN_PANEL_DEPLOYMENTS_DIR=str(deployments),
-                ADMIN_PANEL_LOCAL_PORT_START=3000,
-                ADMIN_PANEL_LOCAL_PORT_COUNT=100,
-            ):
-                from .services.local_admin import restore_tenant_admin_locally
-
-                result = restore_tenant_admin_locally("acme", "http://localhost:3042")
-
-        self.assertEqual(result, {"url": "http://localhost:3042", "started": True})
-        start.assert_called_once_with(workspace.resolve(), 3042)
 
 
 @override_settings(

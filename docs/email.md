@@ -67,7 +67,7 @@ the message. Check Celery logs and Brevo message history.
 - Accepted but not received: inspect Brevo delivery status, spam/quarantine,
   recipient suppression, and DMARC alignment.
 - Link uses localhost/wrong host: deploy the tenant admin and verify
-  `admin_frontend_url` before inviting/resetting.
+  verified admin `TenantDomain` before inviting/resetting.
 - Console output locally: expected when local settings intentionally use the
   console email backend.
 - Celery sees old values: recreate/restart worker containers after changing

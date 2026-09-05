@@ -41,12 +41,7 @@ RUN apt-get update \
     && /venv/bin/celery --version \
     && /venv/bin/gunicorn --version
 
-FROM runtime-base AS local-admin-runtime
+FROM runtime-base AS local-runtime
 COPY --from=local-builder /venv /venv
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends nodejs npm \
-    && rm -rf /var/lib/apt/lists/* \
-    && node --version \
-    && npm --version
 
 FROM runtime-base AS runtime

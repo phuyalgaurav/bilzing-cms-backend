@@ -41,24 +41,12 @@ Select the tenant-management context first. CMS tables are tenant-local and
 must not be queried as global PostgreSQL content. The tenant admin frontend is
 the primary daily CMS UI; Django admin is the operator control plane.
 
-## Vercel says repository cannot be found
+## A new tenant hostname does not open
 
-`ADMIN_PANEL_REPOSITORY` must be the numeric GitHub repository ID. Ensure the
-Vercel GitHub App for the configured account/team can access it. A URL or
-`owner/repository` slug causes `incorrect_git_source_info`.
-
-## Cloudflare DNS authentication error
-
-Confirm the worker container has all three values, not only the host shell:
-
-- `CLOUDFLARE_API_TOKEN`
-- `CLOUDFLARE_ZONE_ID`
-- `CLOUDFLARE_ZONE_NAME`
-
-The token needs Zone Read and DNS Edit for that exact zone. Recreate Celery
-containers after `.env` changes. Minimal containers may not include `curl`; use
-Python/management checks or install debugging tools in a disposable container,
-not the production image.
+Check that provisioning created verified demo/admin `TenantDomain` rows. Then
+verify the platform-level wildcard DNS and TLS for `*.demo.<base>` and
+`*.admin.<base>` point to the two shared frontend deployments. Tenant creation
+does not mutate DNS per tenant.
 
 ## Email request succeeds but no message arrives
 

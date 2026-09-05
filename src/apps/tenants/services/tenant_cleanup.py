@@ -11,7 +11,6 @@ from apps.users.models import CustomUser
 from ..context import tenant_context
 from ..databases import register_tenant_database, tenant_database_path
 from ..models import TenantSite
-from .admin_frontend import delete_tenant_admin
 
 
 def _tenant_models():
@@ -102,10 +101,7 @@ def _delete_orphaned_users(tenant_key, emails):
 
 
 def delete_tenant_resources(tenant):
-    """Remove deployment, DNS, tenant media/database, and unshared logins."""
-    if tenant.admin_deployment_provider or tenant.provision_admin_frontend:
-        delete_tenant_admin(tenant)
-
+    """Remove tenant-owned media/database and unshared logins."""
     file_names = _tenant_file_names(tenant.tenant_key)
     member_emails = _tenant_member_emails(tenant.tenant_key)
     member_emails.add(tenant.admin_email.lower())

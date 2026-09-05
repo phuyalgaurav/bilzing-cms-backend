@@ -23,14 +23,11 @@ docker compose -f local.yml exec web python src/manage.py migrate_tenants --tena
 docker compose -f local.yml exec web python src/manage.py collectstatic --noinput
 ```
 
-## Local tenant-admin recovery
+## Local shared runtimes
 
-```bash
-docker compose -f local.yml exec web python src/manage.py restore_local_admins
-```
-
-This restarts known disposable tenant-admin workspaces. Edit only the canonical
-`bilzing-cms-admin` repository; generated tenant copies are deployment artifacts.
+From the parent workspace run `npm run local`. It starts one admin frontend and
+one consumer frontend for every local tenant; there are no generated copies to
+restore.
 
 ## Test and migration drift
 

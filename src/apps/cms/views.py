@@ -1,8 +1,12 @@
 import csv
 import json
 from io import StringIO
+from urllib.parse import urlsplit
 
 from django.http import HttpResponse
+from django.conf import settings
+from django.core import signing
+from django.contrib.auth.hashers import check_password, make_password
 from django.utils.text import slugify
 from django.db import transaction
 from django.db.models import Q
@@ -16,6 +20,13 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.tenants.modules import MODULE_CATALOG
+from apps.tenants.domains import normalize_hostname
+from apps.tenants.models import TenantDomain
+from apps.tenants.site_manifest import build_site_manifest
+from apps.tenants.theme import validate_site_theme
+from apps.tenants.context import tenant_context
+from apps.tenants.databases import register_tenant_database
+from apps.users.models import CustomUser
 from apps.tenants.capabilities import (
     ROLE_ACTION_CHOICES,
     ROLE_CHOICES,
@@ -55,9 +66,11 @@ from .module_api import (
     resource_transition_timestamp,
     resource_workflow,
 )
+from .public_site import public_site_feature_payloads
 from .permissions import (
     HasResourceAction,
     IsTenantAdmin,
+    IsTenantEditor,
     IsTenantViewer,
     PublicReadOrResourceAction,
     TenantAdminAPIContentPermission,
@@ -336,6 +349,252 @@ class TenantAdminConfigView(APIView):
         return response
 
 
+class PublicSiteManifestView(APIView):
+    """Resolve a verified hostname for the shared public consumer frontend."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [PublicReadThrottle]
+
+    def get(self, request):
+        hostname = normalize_hostname(request.query_params.get("hostname", ""))
+        if not hostname:
+            raise ValidationError({"hostname": "A valid hostname is required."})
+        mapping = (
+            TenantDomain.objects.using("default")
+            .select_related("tenant")
+            .filter(
+                hostname=hostname,
+                is_verified=True,
+                tenant__is_active=True,
+            )
+            .first()
+        )
+        if not mapping:
+            raise NotFound("No active public site is mapped to this hostname.")
+        if mapping.kind == TenantDomain.ADMIN:
+            raise NotFound("This hostname is not a public consumer site.")
+        preview = False
+        preview_token = request.query_params.get("preview", "")
+        if preview_token:
+            try:
+                preview_data = signing.loads(preview_token, salt="site-preview", max_age=3600)
+                preview = preview_data.get("tenant_key") == mapping.tenant.tenant_key
+            except signing.BadSignature:
+                raise ValidationError({"preview": "This preview link is invalid or expired."})
+        access_token = request.headers.get("X-Site-Access", "")
+        access_granted = False
+        if access_token:
+            try:
+                access_data = signing.loads(access_token, salt="site-access", max_age=60 * 60 * 24 * 30)
+                access_granted = (
+                    access_data.get("tenant_key") == mapping.tenant.tenant_key
+                    and access_data.get("version") == mapping.tenant.site_access_version
+                )
+            except signing.BadSignature:
+                access_granted = False
+        if mapping.tenant.site_access != "public" and not preview and not access_granted:
+            return Response(
+                {"detail": "This site requires access before its public manifest can be read.", "access": mapping.tenant.site_access},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        response = Response(build_site_manifest(mapping.tenant, preview=preview))
+        if preview or mapping.tenant.site_access != "public" or access_token:
+            patch_cache_control(response, private=True, no_store=True)
+        else:
+            patch_cache_control(response, public=True, max_age=60, s_maxage=300, stale_while_revalidate=60)
+        patch_vary_headers(response, ("Host",))
+        return response
+
+
+class PublicSiteAccessView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [PublicReadThrottle]
+
+    def post(self, request):
+        hostname = normalize_hostname(request.data.get("hostname", ""))
+        mapping = TenantDomain.objects.using("default").select_related("tenant").filter(
+            hostname=hostname, is_verified=True, tenant__is_active=True
+        ).exclude(kind=TenantDomain.ADMIN).first()
+        if not mapping:
+            raise NotFound("No active public site is mapped to this hostname.")
+        tenant = mapping.tenant
+        password = request.data.get("password", "")
+        if tenant.site_access == "password_protected":
+            valid = bool(tenant.site_password_hash and check_password(password, tenant.site_password_hash))
+        elif tenant.site_access in {"authenticated", "invite_only"}:
+            user = CustomUser.objects.using("default").filter(email__iexact=request.data.get("email", ""), is_active=True).first()
+            alias = register_tenant_database(tenant.tenant_key)
+            with tenant_context(tenant.tenant_key):
+                member = TenantMember.objects.using(alias).filter(email__iexact=user.email, is_active=True).first() if user else None
+            valid = bool(user and member and user.check_password(password))
+        else:
+            raise ValidationError({"detail": "This site does not require an access grant."})
+        if not valid:
+            return Response({"detail": "The supplied credentials are incorrect."}, status=status.HTTP_403_FORBIDDEN)
+        token = signing.dumps(
+            {"tenant_key": tenant.tenant_key, "version": tenant.site_access_version},
+            salt="site-access",
+        )
+        return Response({"access_token": token})
+
+
+class SiteBuilderView(APIView):
+    """Tenant-admin managed public-site configuration for the shared renderer."""
+
+    permission_classes = [IsTenantEditor]
+    throttle_classes = [TenantClientThrottle, AdminMutationThrottle]
+
+    def get(self, request):
+        tenant = request.tenant
+        return Response(self._payload(tenant))
+
+    def patch(self, request):
+        tenant = request.tenant
+        fields = ("site_layout", "site_seo", "site_footer", "site_hero", "site_theme", "site_access")
+        changes = {key: request.data[key] for key in fields if key in request.data}
+        for key in ("site_layout", "site_seo", "site_footer", "site_hero", "site_theme"):
+            if key in changes and not isinstance(changes[key], dict):
+                raise ValidationError({key: "This value must be a JSON object."})
+        if "site_layout" in changes:
+            self._validate_layout(changes["site_layout"])
+        if "site_hero" in changes:
+            self._validate_hero(changes["site_hero"])
+        if "site_theme" in changes:
+            changes["site_theme"] = validate_site_theme(
+                changes["site_theme"],
+                tenant.site_draft_theme or tenant.site_theme,
+            )
+        if "site_access" in changes and changes["site_access"] not in {
+            "public", "password_protected", "authenticated", "invite_only"
+        }:
+            raise ValidationError({"site_access": "Unsupported site access policy."})
+        update_fields = []
+        for key, value in changes.items():
+            target = f"site_draft_{key.removeprefix('site_')}" if key not in {"site_access"} else key
+            setattr(tenant, target, value)
+            update_fields.append(target)
+        password = request.data.get("site_password")
+        if password is not None:
+            if password and len(password) < 8:
+                raise ValidationError({"site_password": "Use at least 8 characters."})
+            tenant.site_password_hash = make_password(password) if password else ""
+            tenant.site_access_version += 1
+            update_fields.extend(["site_password_hash", "site_access_version"])
+        if update_fields:
+            tenant.save(using="default", update_fields=[*update_fields, "updated_at"])
+        return Response(self._payload(tenant))
+
+    @staticmethod
+    def _validate_layout(layout):
+        pages = layout.get("pages", {})
+        if not isinstance(pages, dict):
+            raise ValidationError({"site_layout": "pages must be an object keyed by URL path."})
+        for path, page in pages.items():
+            if not isinstance(path, str) or not path.startswith("/") or not isinstance(page, dict):
+                raise ValidationError({"site_layout": "Every page must use an absolute path and object value."})
+            for key in ("enabled", "show_read", "show_create", "show_in_navigation"):
+                if key in page and not isinstance(page[key], bool):
+                    raise ValidationError({"site_layout": f"{path} {key} must be true or false."})
+            for key in ("title", "description", "navigation_label"):
+                if key in page and not isinstance(page[key], str):
+                    raise ValidationError({"site_layout": f"{path} {key} must be text."})
+            if "seo" in page and not isinstance(page["seo"], dict):
+                raise ValidationError({"site_layout": f"{path} seo must be an object."})
+            sections = page.get("sections", [])
+            if not isinstance(sections, list):
+                raise ValidationError({"site_layout": f"{path} sections must be a list."})
+            ids = set()
+            for section in sections:
+                if not isinstance(section, dict) or not isinstance(section.get("id"), str) or not isinstance(section.get("type"), str):
+                    raise ValidationError({"site_layout": f"Every {path} section needs string id and type values."})
+                if section["id"] in ids:
+                    raise ValidationError({"site_layout": f"Section id {section['id']} is duplicated on {path}."})
+                ids.add(section["id"])
+
+    @staticmethod
+    def _validate_hero(hero):
+        if hero.get("mode", "standard") not in {"standard", "custom"}:
+            raise ValidationError({"site_hero": "mode must be standard or custom."})
+        for key in ("eyebrow", "title", "body", "image_url", "image_alt", "cta_label", "cta_href", "bundle_url", "variant", "source"):
+            if key in hero and not isinstance(hero[key], str):
+                raise ValidationError({"site_hero": f"{key} must be text."})
+        if len(hero.get("source", "").encode("utf-8")) > 250_000:
+            raise ValidationError({"site_hero": "Sandbox source must be 250 KB or smaller."})
+        for key in ("image_url", "bundle_url"):
+            value = hero.get(key, "")
+            if value and urlsplit(value).scheme != "https":
+                raise ValidationError({"site_hero": f"{key} must use HTTPS."})
+        href = hero.get("cta_href", "")
+        if href and not (href.startswith("/") and not href.startswith("//")) and urlsplit(href).scheme != "https":
+            raise ValidationError({"site_hero": "cta_href must be a same-site path or HTTPS URL."})
+        height = hero.get("height", 520)
+        if not isinstance(height, int) or not 320 <= height <= 900:
+            raise ValidationError({"site_hero": "height must be between 320 and 900 pixels."})
+
+    def post(self, request):
+        tenant = request.tenant
+        action = request.data.get("action")
+        if action == "preview":
+            token = signing.dumps({"tenant_key": tenant.tenant_key}, salt="site-preview")
+            domain = tenant.domains.filter(kind=TenantDomain.DEMO, is_verified=True).values_list("hostname", flat=True).first()
+            if not domain:
+                raise ValidationError({"detail": "Add a verified demo domain before previewing."})
+            return Response({"preview_url": f"http{'s' if not settings.DEBUG else ''}://{domain}{':3000' if settings.DEBUG else ''}/?preview={token}"})
+        if action != "publish":
+            raise ValidationError({"action": "Use preview or publish."})
+        for suffix in ("layout", "seo", "footer", "hero", "theme"):
+            setattr(tenant, f"site_{suffix}", getattr(tenant, f"site_draft_{suffix}"))
+        tenant.save(using="default", update_fields=["site_layout", "site_seo", "site_footer", "site_hero", "site_theme", "updated_at"])
+        return Response(self._payload(tenant))
+
+    @staticmethod
+    def _payload(tenant):
+        layout = tenant.site_draft_layout or tenant.site_layout
+        return {
+            "site_layout": layout,
+            "site_seo": tenant.site_draft_seo or tenant.site_seo,
+            "site_footer": tenant.site_draft_footer or tenant.site_footer,
+            "site_hero": tenant.site_draft_hero or tenant.site_hero,
+            "site_theme": tenant.site_draft_theme or tenant.site_theme or tenant.admin_theme,
+            "site_access": tenant.site_access,
+            "has_site_password": bool(tenant.site_password_hash),
+            "manifest_version": tenant.site_manifest_version,
+            "site_features": public_site_feature_payloads(
+                tenant, layout, include_unavailable=True
+            ),
+            "domains": [
+                {"id": domain.id, "hostname": domain.hostname, "kind": domain.kind, "is_primary": domain.is_primary, "is_verified": domain.is_verified, "required_dns": ({"type": "CNAME", "name": domain.hostname, "value": settings.SHARED_CONSUMER_CNAME_TARGET} if domain.kind == TenantDomain.CUSTOM and settings.SHARED_CONSUMER_CNAME_TARGET else None)}
+                for domain in tenant.domains.all()
+            ],
+        }
+
+
+class SiteDomainView(APIView):
+    permission_classes = [IsTenantEditor]
+    throttle_classes = [TenantClientThrottle, AdminMutationThrottle]
+
+    def post(self, request):
+        hostname = normalize_hostname(request.data.get("hostname", ""))
+        if not hostname or hostname.endswith(".localhost"):
+            raise ValidationError({"hostname": "Enter a valid customer-owned hostname."})
+        domain, created = TenantDomain.objects.using("default").get_or_create(
+            hostname=hostname,
+            defaults={"tenant": request.tenant, "kind": TenantDomain.CUSTOM, "is_verified": False},
+        )
+        if domain.tenant_id != request.tenant.id:
+            raise ValidationError({"hostname": "This hostname is already assigned to another tenant."})
+        return Response({"id": domain.id, "hostname": domain.hostname, "kind": domain.kind, "is_primary": domain.is_primary, "is_verified": domain.is_verified, "created": created}, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    def delete(self, request, domain_id):
+        domain = request.tenant.domains.filter(pk=domain_id, kind=TenantDomain.CUSTOM).first()
+        if not domain:
+            raise NotFound("Custom domain not found.")
+        domain.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class TenantCapabilitiesView(APIView):
     """Public, tenant-specific contract for consumer frontend feature discovery."""
 
@@ -355,8 +614,8 @@ class TenantCapabilitiesView(APIView):
                     "enabled_modules": tenant.enabled_modules,
                 },
                 "admin": {
-                    "url": tenant.admin_frontend_url or None,
-                    "available": bool(tenant.admin_frontend_url),
+                    "url": tenant.admin_url,
+                    "available": bool(tenant.admin_url),
                 },
                 "endpoints": {
                     "tenant_config": "/api/v1/tenant-config/",

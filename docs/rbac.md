@@ -82,5 +82,5 @@ management, or private resources.
 - Hide unavailable resources and actions using `allowed_actions`.
 - Still handle `403`; permissions can change while the page is open.
 - Never infer delete/publish access only from the JWT role name.
-- Never trust a browser-provided tenant key over the deployment’s configured
-  tenant key.
+- Never trust a browser-provided tenant key over the server-derived admin
+  hostname identity.

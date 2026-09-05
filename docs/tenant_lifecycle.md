@@ -1,114 +1,67 @@
 # Tenant lifecycle
 
-## Control-plane responsibility
+## One creation flow
 
-Tenants are created and destroyed in Django admin. The tenant admin frontend is
-for the tenant’s employees; it does not create tenant databases or deployments.
+Tenants are created in Django Admin. The shared tenant admin is for employees;
+it cannot create another tenant or frontend deployment.
 
-## Create a tenant
+In Tenant Sites, enter the workspace name, optional custom public domain, owner
+email, initial password for a new global user, module selection, optional
+starter-data choice, and branding/configuration. The backend derives a unique,
+immutable internal slug from the name; it is not an operator field. Base modules
+are always restored by module resolution.
 
-In Tenant Sites, provide:
+Saving a new `TenantSite` in Django Admin runs the canonical provisioning task
+immediately, so the create action does not report success before the two sites
+exist. Trusted programmatic creation queues that same task through Celery. The
+task is idempotent and:
 
-- business/workspace name;
-- immutable unique `tenant_key`;
-- intended custom admin domain;
-- first administrator email;
-- initial password and confirmation for a new global user;
-- module preset and final enabled-module selection;
-- optional sample data;
-- whether to provision the admin frontend;
-- branding/theme configuration.
+1. creates/registers and migrates the tenant SQLite database;
+2. configures WAL and the busy timeout;
+3. creates built-in roles and the owner Super Admin membership;
+4. seeds starter content when selected;
+5. initializes the default published and draft site layout;
+6. creates and verifies `<tenant>.demo.<SHARED_FRONTEND_BASE_DOMAIN>`;
+7. creates and verifies `<tenant>.admin.<SHARED_FRONTEND_BASE_DOMAIN>`;
+8. records success or failure in Deployment Logs.
 
-Base modules—website pages, media, user management, and settings—are always
-restored by module resolution. A preset is only a starting selection; the saved
-enabled-module list is authoritative.
+Both URLs point at already-deployed shared runtimes. No tenant-specific project,
+repository copy, build, provider metadata, or deployment URL is created. The
+admin URL used by capabilities and email is derived from the verified admin
+hostname.
 
-If the administrator email already has a global CMS login, leave the password
-blank and reuse the existing credentials. A new global user requires a password
-that passes Django validation.
-
-## Provisioning result
-
-After the global transaction commits, Celery:
-
-1. creates/registers the tenant database;
-2. applies every CMS migration;
-3. enables SQLite WAL and the busy timeout;
-4. creates built-in role definitions;
-5. creates the first active Super Admin membership;
-6. seeds optional sample content;
-7. creates the admin deployment when requested;
-8. stores deployment provider, domain, and final URL;
-9. records the result in Deployment Logs.
-
-The first owner receives no email. Email is used for invited employees and
-password recovery.
-
-## Deployment controls
-
-The Tenant Site change page shows state-specific controls:
-
-- **Create admin deployment** when no deployment exists;
-- **Redeploy** when a deployment exists;
-- **Delete deployment** when a deployment exists.
-
-Redeploy uses the current head of the canonical admin repository’s configured
-branch and the tenant’s current theme/module settings. It never deploys a stale
-copy of the tenant workspace.
-
-Deleting only the deployment removes hosting and managed DNS but preserves the
-tenant database and CMS records. A later Create operation can restore the admin
-site.
+Production must route the two wildcard hostname families to the corresponding
+shared frontend deployments. The database mapping makes the hostname usable by
+the application; DNS/TLS wildcard setup is platform infrastructure performed
+once, not once per tenant.
 
 ## Employee access
 
-Only a Super Admin manages Members in the tenant admin:
+Only a Super Admin manages Members. New members receive a signed invitation;
+existing global users receive an access link. Invitations expire after seven
+days and password-reset links after one hour. Membership changes are checked
+against the tenant database on every authenticated request.
 
-1. enter an employee email;
-2. choose a role;
-3. save the member;
-4. the backend creates or reuses the global identity and sends the appropriate
-   invitation/access email;
-5. a new user follows the signed invitation link and creates a password.
+## Changes after creation
 
-Invitations expire after seven days. Password-reset links expire after one
-hour. Deactivating or removing a membership is enforced immediately because the
-backend checks the tenant database, not only the role claim in an older JWT.
+Modules, branding, admin presentation, public layout, theme, SEO, footer, and
+hero code are runtime data. Saving or publishing them updates the existing
+tenant record and invalidates the relevant shared-consumer cache; it never
+redeploys a frontend.
 
-The backend prevents removing or demoting the last active Super Admin.
-
-## Change modules or branding
-
-Update the Tenant Site in Django admin, save it, then redeploy when build-time
-fallback variables need refreshing. Runtime tenant configuration is loaded from
-`/api/v1/tenant-config/`, so branding changes can appear without a source-code
-fork. Disabled module APIs return `404`, and the admin hides their navigation.
-
-Admin presentation is edited through the single Theme JSON field. The entire
-validated object is authoritative; stale visual form controls are not merged
-back into it. R2 logo, favicon, and login-background uploads replace only their
-matching URL when the upload itself changes.
+Custom public domains are additional verified `TenantDomain` mappings. They do
+not create another site or runtime.
 
 ## Delete a tenant
 
-Tenant deletion is intentionally destructive. The cleanup service removes:
-
-- Vercel or local admin deployment;
-- custom domain attachment and managed Cloudflare DNS;
-- tenant SQLite database plus WAL/journal files;
-- tenant-scoped local/R2 media;
-- unshared non-staff global login accounts.
-
-Global users retained by another tenant or Django staff status are not deleted.
-Back up the tenant database and media before deletion when recovery may be
-required.
+Tenant deletion removes the tenant database and journal files, tenant-scoped
+media, hostname mappings, and non-staff global users not shared by another
+tenant. The shared admin and consumer deployments remain untouched. Back up
+tenant data and media first when recovery may be required.
 
 ## Audit and recovery
 
-Use Deployment Logs as the first source for provisioning, redeployment, email,
-DNS, and cleanup failures. Do not infer success from the admin redirect alone;
-these operations are asynchronous.
-
-For local recovery, `restore_local_admins` can restart saved local deployments.
-Tenant schema repair uses `migrate_tenants`, optionally with `--tenant` for one
-workspace.
+Use Deployment Logs for detailed provisioning results. The tenant change page
+and list bulk action provide **Provision / repair sites**, which safely reruns
+the same idempotent lifecycle. Tenant schema repair also supports
+`migrate_tenants`, optionally with `--tenant` for one workspace.

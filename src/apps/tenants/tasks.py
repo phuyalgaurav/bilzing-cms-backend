@@ -1,5 +1,6 @@
+from django.conf import settings
 from django.core.management import call_command
-from django.db import connections
+from django.db import connections, transaction
 
 from apps.cms.models import Navigation, Page, Post, TenantMember, TenantRole
 from apps.cms.permissions import default_permissions
@@ -7,13 +8,9 @@ from config.celery import app
 
 from .context import tenant_context
 from .databases import register_tenant_database
-from .models import DeploymentLog, TenantSite
+from .domains import runtime_url
+from .models import DeploymentLog, TenantDomain, TenantSite
 from .capabilities import role_permissions_for
-from .services.admin_frontend import (
-    delete_tenant_admin,
-    deploy_tenant_admin,
-    remove_previous_tenant_admin_domain,
-)
 
 BUILTIN_ROLE_POLICIES = {
     role: sorted(default_permissions(role))
@@ -100,6 +97,76 @@ def seed_starter_content(tenant, alias):
         )
 
 
+def default_site_layout(tenant):
+    sections = [{"id": "hero", "type": "custom_hero", "title": f"Welcome to {tenant.name}"}]
+    if tenant.has_module("service_catalog"):
+        sections.append({"id": "services", "type": "services", "title": "Services"})
+    if tenant.has_module("product_catalog"):
+        sections.append({"id": "products", "type": "products", "title": "Products"})
+    sections.append({"id": "contact", "type": "contact", "title": "Get in touch", "body": "Tell us how we can help."})
+    return {"pages": {"/": {"sections": sections}}}
+
+
+def _provision_runtime_domain(tenant, kind, hostname):
+    """Create the canonical shared-runtime mapping without stealing a hostname."""
+    existing = (
+        TenantDomain.objects.using("default")
+        .filter(hostname=hostname)
+        .select_related("tenant")
+        .first()
+    )
+    if existing and existing.tenant_id != tenant.pk:
+        raise RuntimeError(
+            f"Cannot provision {hostname}: it belongs to "
+            f"tenant {existing.tenant.tenant_key}."
+        )
+
+    # Demo/admin hostnames are deterministic and singular. Retire aliases from
+    # older provisioning implementations; customer domains use CUSTOM and are
+    # intentionally unaffected.
+    TenantDomain.objects.using("default").filter(
+        tenant=tenant, kind=kind
+    ).exclude(hostname=hostname).delete()
+    domain, _ = TenantDomain.objects.using("default").update_or_create(
+        hostname=hostname,
+        defaults={
+            "tenant": tenant,
+            "kind": kind,
+            "is_primary": True,
+            "is_verified": True,
+        },
+    )
+    return domain
+
+
+def _provision_custom_domain(tenant, hostname):
+    """Register an operator-supplied public hostname without affecting aliases."""
+    existing = (
+        TenantDomain.objects.using("default")
+        .filter(hostname=hostname)
+        .select_related("tenant")
+        .first()
+    )
+    if existing and existing.tenant_id != tenant.pk:
+        raise RuntimeError(
+            f"Cannot provision {hostname}: it belongs to "
+            f"tenant {existing.tenant.tenant_key}."
+        )
+    TenantDomain.objects.using("default").filter(
+        tenant=tenant, kind=TenantDomain.CUSTOM, is_primary=True
+    ).exclude(hostname=hostname).update(is_primary=False)
+    domain, _ = TenantDomain.objects.using("default").update_or_create(
+        hostname=hostname,
+        defaults={
+            "tenant": tenant,
+            "kind": TenantDomain.CUSTOM,
+            "is_primary": True,
+            "is_verified": True,
+        },
+    )
+    return domain
+
+
 @app.task(bind=True, autoretry_for=(OSError,), retry_backoff=True, max_retries=3)
 def provision_tenant_task(self, tenant_site_id):
     tenant = TenantSite.objects.using("default").get(pk=tenant_site_id)
@@ -124,112 +191,48 @@ def provision_tenant_task(self, tenant_site_id):
             )
             if tenant.seed_dummy_data:
                 seed_starter_content(tenant, alias)
-        if not tenant.provision_admin_frontend:
+        with transaction.atomic(using="default"):
+            site_update_fields = []
+            if not tenant.site_layout:
+                tenant.site_layout = default_site_layout(tenant)
+                site_update_fields.append("site_layout")
+            if not tenant.site_draft_layout:
+                tenant.site_draft_layout = tenant.site_layout
+                site_update_fields.append("site_draft_layout")
+            if site_update_fields:
+                tenant.save(
+                    using="default",
+                    update_fields=[*site_update_fields, "updated_at"],
+                )
+            base_domain = settings.SHARED_FRONTEND_BASE_DOMAIN
+            public_domain = _provision_runtime_domain(
+                tenant,
+                TenantDomain.DEMO,
+                f"{tenant.tenant_key}.demo.{base_domain}",
+            )
+            public_site_domain = public_domain
+            if tenant.domain and tenant.domain != public_domain.hostname:
+                public_site_domain = _provision_custom_domain(tenant, tenant.domain)
+            admin_domain = _provision_runtime_domain(
+                tenant,
+                TenantDomain.ADMIN,
+                f"{tenant.tenant_key}.admin.{base_domain}",
+            )
             DeploymentLog.objects.using("default").create(
                 tenant=tenant,
                 status="ready",
-                message="Database, roles, modules, and starter content created; admin frontend deployment skipped",
+                message=(
+                    "Tenant database, owner, modules, starter site, and shared "
+                    "public/admin runtime mappings provisioned"
+                ),
             )
-            return ""
-
-        deployment = deploy_tenant_admin(tenant)
-        tenant.admin_frontend_url = deployment["url"]
-        tenant.admin_deployment_provider = deployment["provider"]
-        tenant.admin_deployment_domain = deployment.get("domain", "")
-        tenant.save(
-            using="default",
-            update_fields=[
-                "admin_frontend_url",
-                "admin_deployment_provider",
-                "admin_deployment_domain",
-                "updated_at",
-            ],
-        )
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant,
-            status="ready",
-            message="Database, roles, modules, starter content, and deployment completed",
-            external_id=deployment.get("id", ""),
-        )
-        return deployment["url"]
+        return {
+            "tenant_key": tenant.tenant_key,
+            "site_url": runtime_url(public_site_domain.hostname, local_port=3000),
+            "admin_url": runtime_url(admin_domain.hostname, local_port=3002),
+        }
     except Exception as exc:
         DeploymentLog.objects.using("default").create(
             tenant=tenant, status="failed", message=str(exc)[:2000]
-        )
-        raise
-
-
-@app.task(bind=True, autoretry_for=(OSError,), retry_backoff=True, max_retries=3)
-def redeploy_tenant_admin_task(self, tenant_site_id):
-    """Redeploy a tenant's admin with its current branding and module selection."""
-    tenant = TenantSite.objects.using("default").get(pk=tenant_site_id)
-    DeploymentLog.objects.using("default").create(
-        tenant=tenant,
-        status="redeploying",
-        message="Admin frontend redeployment started",
-    )
-    try:
-        previous_domain = tenant.admin_deployment_domain
-        deployment = deploy_tenant_admin(tenant)
-        deployed_domain = deployment.get("domain", "")
-        if previous_domain and previous_domain != deployed_domain:
-            remove_previous_tenant_admin_domain(tenant, previous_domain)
-        tenant.admin_frontend_url = deployment["url"]
-        tenant.admin_deployment_provider = deployment["provider"]
-        tenant.admin_deployment_domain = deployed_domain
-        tenant.save(
-            using="default",
-            update_fields=[
-                "admin_frontend_url",
-                "admin_deployment_provider",
-                "admin_deployment_domain",
-                "updated_at",
-            ],
-        )
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant,
-            status="ready",
-            message="Admin frontend redeployment completed",
-            external_id=deployment.get("id", ""),
-        )
-        return deployment["url"]
-    except Exception as exc:
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant,
-            status="failed",
-            message=f"Admin frontend redeployment failed: {str(exc)[:1900]}",
-        )
-        raise
-
-
-@app.task(bind=True, autoretry_for=(OSError,), retry_backoff=True, max_retries=3)
-def delete_tenant_admin_task(self, tenant_site_id):
-    """Delete a tenant's remote admin deployment while retaining its CMS data."""
-    tenant = TenantSite.objects.using("default").get(pk=tenant_site_id)
-    DeploymentLog.objects.using("default").create(
-        tenant=tenant, status="deleting", message="Admin frontend deletion started"
-    )
-    try:
-        delete_tenant_admin(tenant)
-        tenant.admin_frontend_url = ""
-        tenant.admin_deployment_provider = ""
-        tenant.admin_deployment_domain = ""
-        tenant.save(
-            using="default",
-            update_fields=[
-                "admin_frontend_url",
-                "admin_deployment_provider",
-                "admin_deployment_domain",
-                "updated_at",
-            ],
-        )
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant, status="deleted", message="Admin frontend deployment deleted"
-        )
-    except Exception as exc:
-        DeploymentLog.objects.using("default").create(
-            tenant=tenant,
-            status="failed",
-            message=f"Admin frontend deletion failed: {str(exc)[:1900]}",
         )
         raise

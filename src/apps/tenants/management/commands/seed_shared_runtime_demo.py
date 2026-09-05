@@ -1,0 +1,216 @@
+from django.core.management.base import BaseCommand
+
+from apps.cms.models import Navigation, Page, TenantMember, TenantRole
+from apps.cms.resource_models import resource_model
+from apps.tenants.capabilities import role_permissions_for
+from apps.tenants.context import tenant_context
+from apps.tenants.databases import register_tenant_database
+from apps.tenants.models import TenantSite
+from apps.tenants.tasks import provision_tenant_task
+from apps.tenants.theme import default_admin_theme
+from apps.users.models import CustomUser
+
+
+LOCAL_ADMIN_PASSWORD = "local-admin-1234"
+
+
+TENANTS = (
+    {
+        "key": "acme-local",
+        "name": "Acme Fieldwork",
+        "host": "acme-local.demo.localhost",
+        "modules": [
+            "website_pages", "media_library", "user_management", "settings",
+            "service_catalog", "contact_management", "analytics",
+        ],
+        "theme": {
+            "primary_color": "#ff5a1f", "secondary_color": "#17212b",
+            "accent_color": "#f7c948", "background_color": "#f4efe6",
+            "surface_color": "#fffaf2", "text_color": "#17212b",
+            "muted_text_color": "#5e6872", "border_radius": "0.25rem",
+            "font_family": "Arial", "heading_font_family": "Georgia",
+            "content_width": "100%", "content_gutter": "28px",
+        },
+        "layout": {
+            "pages": {
+                "/": {"sections": [
+                    {"id": "hero", "type": "custom_hero", "title": "Built for hard jobs and open country", "body": "Acme equips field teams with practical services that keep work moving."},
+                    {"id": "services", "type": "services", "resource": "services", "title": "Field services"},
+                    {"id": "contact", "type": "contact", "title": "Plan the next job", "body": "Tell us what the site needs and our crew will respond."},
+                ]},
+                "/about": {"sections": [
+                    {"id": "story", "type": "rich_text", "title": "Independent by design", "body": "Acme is a local fieldwork company focused on durable outcomes and clear communication."}
+                ]},
+            }
+        },
+        "records": (
+            ("site assessment", "A practical survey and written plan for complex sites."),
+            ("field installation", "Experienced crews for careful, dependable installation."),
+            ("maintenance", "Scheduled checks that prevent expensive interruptions."),
+        ),
+    },
+    {
+        "key": "nike-local",
+        "name": "Northline Athletics",
+        "host": "nike-local.demo.localhost",
+        "modules": [
+            "website_pages", "media_library", "user_management", "settings",
+            "product_catalog", "gallery", "notifications", "analytics",
+        ],
+        "theme": {
+            "primary_color": "#161616", "secondary_color": "#f5f5f2",
+            "accent_color": "#ccff00", "background_color": "#0b0b0b",
+            "surface_color": "#171717", "text_color": "#f8f8f4",
+            "muted_text_color": "#abab9f", "border_radius": "1.5rem",
+            "font_family": "Arial", "heading_font_family": "Arial Black",
+            "content_width": "100%", "content_gutter": "28px",
+        },
+        "layout": {
+            "pages": {
+                "/": {"sections": [
+                    {"id": "hero", "type": "custom_hero", "title": "Move past ordinary", "body": "Technical essentials for training, recovery, and the street."},
+                    {"id": "products", "type": "products", "resource": "products", "title": "New equipment"},
+                    {"id": "newsletter", "type": "rich_text", "title": "The Northline dispatch", "body": "Product releases, athlete stories, and local sessions—sent occasionally."},
+                ]},
+                "/about": {"sections": [
+                    {"id": "principle", "type": "rich_text", "title": "Designed around motion", "body": "Northline makes a focused collection for athletes who train every day."}
+                ]},
+            }
+        },
+        "records": (
+            ("tempo runner", "A lightweight daily trainer with a responsive ride."),
+            ("studio shell", "A packable layer for unpredictable sessions."),
+            ("recovery slide", "Soft support after long miles and hard efforts."),
+        ),
+    },
+)
+
+
+def sandbox_hero(definition):
+    lead = definition["layout"]["pages"]["/"]["sections"][0]
+    background = definition["theme"]["secondary_color"]
+    accent = definition["theme"]["accent_color"]
+    return {
+        "mode": "custom",
+        "height": 560,
+        "sdk_version": "1",
+        "source": f'''const Hero = () => {{
+  const [opening, setOpening] = React.useState(false);
+  return <main style={{{{boxSizing:"border-box",minHeight:"100vh",display:"grid",placeItems:"center",padding:"clamp(40px,8vw,110px)",background:"{background}",color:"white",fontFamily:"system-ui,sans-serif"}}}}>
+    <div style={{{{width:"min(960px,100%)"}}}}>
+      <small style={{{{color:"{accent}",fontWeight:800,letterSpacing:".16em"}}}}>{definition["name"].upper()}</small>
+      <h1 style={{{{fontSize:"clamp(3rem,9vw,7rem)",lineHeight:.92,letterSpacing:"-.06em",margin:"16px 0"}}}}>{lead["title"]}</h1>
+      <p style={{{{maxWidth:620,fontSize:"1.15rem",lineHeight:1.6,opacity:.75}}}}>{lead["body"]}</p>
+      <button id="hero-action" onClick={{() => {{ setOpening(true); bilzing.navigation.go("/contact"); }}}} style={{{{marginTop:18,padding:"13px 20px",border:0,borderRadius:999,fontWeight:800,cursor:"pointer"}}}}>{{opening ? "Opening contact…" : "Contact us"}}</button>
+    </div>
+  </main>;
+}};
+render(<Hero />);''',
+    }
+
+
+class Command(BaseCommand):
+    help = "Create two idempotent local tenants for shared-runtime browser testing."
+
+    def handle(self, *args, **options):
+        for definition in TENANTS:
+            tenant = self._upsert_tenant(definition)
+            provision_tenant_task.run(tenant.pk)
+            alias = register_tenant_database(tenant.tenant_key)
+            self._seed_database(tenant, alias, definition)
+            self.stdout.write(self.style.SUCCESS(
+                f"{definition['host']}: {tenant.name} ({tenant.tenant_key}); "
+                f"admin: {tenant.admin_url}"
+            ))
+
+    def _upsert_tenant(self, definition):
+        tenant = TenantSite.objects.using("default").filter(
+            tenant_key=definition["key"]
+        ).first()
+        values = {
+            "name": definition["name"],
+            "domain": definition["host"],
+            "admin_email": f"owner@{definition['key']}.test",
+            "enabled_modules": definition["modules"],
+            "site_layout": definition["layout"],
+            "site_draft_layout": definition["layout"],
+            "site_seo": {
+                "title": definition["name"],
+                "description": definition["layout"]["pages"]["/"]["sections"][0]["body"],
+                "robots": "noindex,nofollow",
+            },
+            "site_footer": {"text": f"Local shared-runtime demo for {definition['name']}"},
+            "site_draft_footer": {"text": f"Local shared-runtime demo for {definition['name']}"},
+            "site_hero": sandbox_hero(definition),
+            "site_draft_hero": sandbox_hero(definition),
+            "site_access": "public",
+            "is_active": True,
+        }
+        theme = {**default_admin_theme(), **definition["theme"], "brand_name": definition["name"]}
+        values["site_theme"] = theme
+        values["site_draft_theme"] = theme
+        values["site_draft_seo"] = values["site_seo"]
+        if tenant is None:
+            tenant = TenantSite(tenant_key=definition["key"], admin_theme=theme, **values)
+            # Avoid the normal asynchronous provisioning signal. This command performs
+            # the same local-only database setup synchronously below.
+            TenantSite.objects.using("default").bulk_create([tenant])
+            tenant = TenantSite.objects.using("default").get(tenant_key=definition["key"])
+        else:
+            for key, value in values.items():
+                setattr(tenant, key, value)
+            tenant.admin_theme = theme
+            tenant.save(using="default")
+        owner, _created = CustomUser.objects.using("default").get_or_create(
+            email=tenant.admin_email,
+            defaults={"is_active": True},
+        )
+        owner.is_active = True
+        owner.set_password(LOCAL_ADMIN_PASSWORD)
+        owner.save(using="default", update_fields=["password", "is_active", "updated_at"])
+        return tenant
+
+    def _seed_database(self, tenant, alias, definition):
+        with tenant_context(tenant.tenant_key):
+            for role, _label in TenantRole.ROLE_CHOICES:
+                TenantRole.objects.using(alias).update_or_create(
+                    name=role,
+                    defaults={"permissions": role_permissions_for(tenant, role)},
+                )
+            TenantMember.objects.using(alias).update_or_create(
+                email=tenant.admin_email,
+                defaults={"role": TenantRole.SUPER_ADMIN, "is_active": True},
+            )
+            for title, slug, excerpt in (
+                ("Home", "home", definition["layout"]["pages"]["/"]["sections"][0]["body"]),
+                ("About", "about", f"Learn about {tenant.name}."),
+            ):
+                Page.objects.using(alias).update_or_create(
+                    slug=slug,
+                    defaults={
+                        "title": title, "status": Page.STATUS_PUBLISHED,
+                        "excerpt": excerpt, "content": {"body": excerpt},
+                        "seo": {"title": f"{title} | {tenant.name}", "description": excerpt},
+                    },
+                )
+            Navigation.objects.using(alias).update_or_create(
+                slug="main",
+                defaults={"name": "Main navigation", "items": [
+                    {"label": "Home", "href": "/"}, {"label": "About", "href": "/about"},
+                ]},
+            )
+            module_key, resource_key = (
+                ("service_catalog", "services")
+                if "service_catalog" in tenant.enabled_modules
+                else ("product_catalog", "products")
+            )
+            model = resource_model(module_key, resource_key)
+            for position, (name, description) in enumerate(definition["records"]):
+                model.objects.using(alias).update_or_create(
+                    slug=name.replace(" ", "-"),
+                    defaults={
+                        "name": name.title(), "title": name.title(),
+                        "description": description, "status": model.STATUS_PUBLISHED,
+                        "visibility": model.VISIBILITY_PUBLIC, "sort_order": position,
+                    },
+                )
