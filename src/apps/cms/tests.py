@@ -1,7 +1,12 @@
+import copy
+import hashlib
+import io
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from django.contrib import admin
 from django.core import mail, signing
@@ -10,7 +15,9 @@ from django.db import connections
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
-from rest_framework.exceptions import Throttled
+from django.utils.text import slugify
+from PIL import Image
+from rest_framework.exceptions import Throttled, ValidationError
 from rest_framework.test import APIClient, APIRequestFactory
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -24,6 +31,7 @@ from apps.tenants.signals import allow_active_tenant_cors_origin
 from apps.tenants.tasks import provision_tenant_task
 from apps.users.models import CustomUser
 
+from .hero_validation import hero_source_error
 from .models import (
     CmsRecordActivity,
     CmsRecordNote,
@@ -42,8 +50,30 @@ from .module_api import (
     resource_fields,
 )
 from .resource_models import RESOURCE_MODELS, resource_model
+from .serializers import MediaBlockSerializer
 
 register_tenant_database("test-tenant")
+
+
+class HeroSourceValidationTests(SimpleTestCase):
+    def test_accepts_react_jsx_and_requires_a_render_call(self):
+        self.assertEqual(
+            hero_source_error(
+                "const Hero = () => <main><h1>Hello</h1></main>; render(<Hero />);"
+            ),
+            "",
+        )
+        self.assertIn("render", hero_source_error("const Hero = () => <main />;"))
+
+    def test_rejects_syntax_errors_and_module_statements(self):
+        self.assertIn(
+            "line 1",
+            hero_source_error("const Hero = () => {{ render(<main />);"),
+        )
+        self.assertIn(
+            "import or export",
+            hero_source_error('import React from "react"; render(<main />);'),
+        )
 
 
 class CmsCacheInvalidationSignalTests(SimpleTestCase):
@@ -119,8 +149,13 @@ class TenantAwareAdminTests(SimpleTestCase):
                 }
                 self.assertTrue(expected_fields.issubset(fields))
                 for field_name in expected_fields:
-                    expected_type = "json" if field_name == "gallery" else "url"
+                    expected_type = "media_list" if field_name == "gallery" else "media"
                     self.assertEqual(fields[field_name].type, expected_type)
+
+        gallery_fields = {
+            field.key: field for field in resource_fields("gallery", "gallery-items")
+        }
+        self.assertEqual(gallery_fields["url"].type, "media")
 
         redirect_fields = {
             field.key: field for field in resource_fields("seo_management", "redirects")
@@ -131,6 +166,16 @@ class TenantAwareAdminTests(SimpleTestCase):
             {301, 302, 307, 308},
         )
         self.assertIn("featured_image", {field.name for field in Page._meta.fields})
+
+    def test_media_presets_are_backend_owned_and_section_aware(self):
+        from .media import media_preset
+
+        self.assertEqual(media_preset("hero")["aspect_ratio"], "16 / 9")
+        self.assertEqual(
+            media_preset("unsupported-client-value", "feature_grid")["key"],
+            "card",
+        )
+        self.assertEqual(media_preset("", "image")["key"], "editorial_wide")
 
     def test_location_coordinates_preserve_map_pin_precision(self):
         locations = resource_model("location_management", "locations")
@@ -193,9 +238,16 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertIn(response.status_code, (401, 403))
         token = self.tenant_token()
         for path in (endpoint, "/api/v1/admin/site-builder/"):
-            for method, body in (("get", None), ("patch", {"site_hero": {}}), ("post", {"action": "publish"})):
+            for method, body in (
+                ("get", None),
+                ("patch", {"site_hero": {}}),
+                ("post", {"action": "publish"}),
+            ):
                 response = getattr(self.client, method)(
-                    path, body, format="json", HTTP_X_TENANT_KEY=self.tenant_key,
+                    path,
+                    body,
+                    format="json",
+                    HTTP_X_TENANT_KEY=self.tenant_key,
                     HTTP_AUTHORIZATION=f"Bearer {token}",
                 )
                 self.assertEqual(response.status_code, 403)
@@ -205,25 +257,40 @@ class TenantIsolationAPITests(TransactionTestCase):
         user = CustomUser.objects.get(email="super_admin@example.com")
         user.is_staff = True
         user.save(update_fields=["is_staff"])
-        headers = {"HTTP_X_TENANT_KEY": self.tenant_key, "HTTP_AUTHORIZATION": f"Bearer {token}"}
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
         endpoint = "/api/v1/admin/react-renderer/"
         self.tenant.site_seo = {"title": "Live title"}
         self.tenant.site_draft_seo = {"title": "Unpublished title"}
-        self.tenant.site_layout = {"pages": {"/": {"sections": [{"id": "content", "type": "services"}]}}}
+        self.tenant.site_layout = {
+            "pages": {"/": {"sections": [{"id": "content", "type": "services"}]}}
+        }
         self.tenant.site_draft_layout = {"pages": {"/draft-only": {"sections": []}}}
         self.tenant.save()
         # Also cover the legacy GET payload that was never exercised previously.
-        self.assertEqual(self.client.get("/api/v1/admin/site-builder/", **headers).status_code, 200)
+        self.assertEqual(
+            self.client.get("/api/v1/admin/site-builder/", **headers).status_code, 200
+        )
         response = self.client.get(endpoint, **headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data), {"site_hero", "manifest_version"})
-        hero = {"mode": "custom", "source": "render(<h1>Hello React</h1>);", "height": 520}
-        response = self.client.patch(endpoint, {"site_hero": hero}, format="json", **headers)
+        hero = {
+            "mode": "custom",
+            "source": "render(<h1>Hello React</h1>);",
+            "height": 520,
+        }
+        response = self.client.patch(
+            endpoint, {"site_hero": hero}, format="json", **headers
+        )
         self.assertEqual(response.status_code, 200)
         self.tenant.refresh_from_db()
         self.assertNotEqual(self.tenant.site_hero, hero)
         for _ in range(2):
-            response = self.client.post(endpoint, {"action": "publish"}, format="json", **headers)
+            response = self.client.post(
+                endpoint, {"action": "publish"}, format="json", **headers
+            )
             self.assertEqual(response.status_code, 200)
         self.tenant.refresh_from_db()
         self.assertEqual(self.tenant.site_hero, hero)
@@ -231,11 +298,88 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(self.tenant.site_draft_seo, {"title": "Unpublished title"})
         self.assertIn("/draft-only", self.tenant.site_draft_layout["pages"])
         self.assertEqual(len(self.tenant.site_layout["pages"]["/"]["sections"]), 2)
-        self.assertEqual(self.client.patch(endpoint, {"site_seo": {}}, format="json", **headers).status_code, 400)
+        self.assertEqual(
+            self.client.patch(
+                endpoint, {"site_seo": {}}, format="json", **headers
+            ).status_code,
+            400,
+        )
         # Revoking platform access must invalidate the same previously issued JWT.
         user.is_staff = False
         user.save(update_fields=["is_staff"])
         self.assertEqual(self.client.get(endpoint, **headers).status_code, 403)
+
+    def test_invalid_react_stays_draft_and_cannot_replace_live_hero(self):
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        endpoint = "/api/v1/admin/react-renderer/"
+        live_hero = {
+            "mode": "custom",
+            "source": "render(<h1>Last known good</h1>);",
+            "height": 520,
+        }
+        invalid_draft = {
+            "mode": "custom",
+            "source": "const Hero = () => {{ render(<Hero />);",
+            "height": 520,
+        }
+        self.tenant.site_hero = live_hero
+        self.tenant.save(update_fields=["site_hero"])
+
+        response = self.client.patch(
+            endpoint, {"site_hero": invalid_draft}, format="json", **headers
+        )
+        self.assertEqual(response.status_code, 200)
+        response = self.client.post(
+            endpoint, {"action": "publish"}, format="json", **headers
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("syntax error", str(response.data["site_hero"]))
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.site_draft_hero, invalid_draft)
+        self.assertEqual(self.tenant.site_hero, live_hero)
+
+    def test_developer_renderer_creates_real_draft_consumer_preview(self):
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        TenantDomain.objects.create(
+            tenant=self.tenant,
+            hostname="test-tenant.demo.localhost",
+            kind=TenantDomain.DEMO,
+            is_verified=True,
+        )
+        response = self.client.post(
+            "/api/v1/admin/react-renderer/",
+            {"action": "preview"},
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        preview_url = response.data["preview_url"]
+        parsed_preview = urlsplit(preview_url)
+        self.assertIn(parsed_preview.scheme, {"http", "https"})
+        preview_host = parsed_preview.hostname
+        self.assertIn(
+            preview_host,
+            self.tenant.domains.filter(
+                kind=TenantDomain.DEMO, is_verified=True
+            ).values_list("hostname", flat=True),
+        )
+        preview_token = preview_url.split("?preview=", 1)[1]
+        self.assertEqual(
+            signing.loads(preview_token, salt="site-preview", max_age=3600),
+            {"tenant_key": self.tenant_key},
+        )
 
     def enable_modules(self, *module_keys):
         self.tenant.enabled_modules = list(
@@ -263,9 +407,15 @@ class TenantIsolationAPITests(TransactionTestCase):
         payload = response.json()
         self.assertEqual(payload["tenant"]["key"], self.tenant_key)
         self.assertEqual(payload["admin"]["url"], self.tenant.admin_url)
-        self.assertEqual(payload["endpoints"]["public_modules"], "/api/v1/public/modules/")
-        pages = next(module for module in payload["modules"] if module["key"] == "website_pages")
-        page_resource = next(resource for resource in pages["resources"] if resource["key"] == "pages")
+        self.assertEqual(
+            payload["endpoints"]["public_modules"], "/api/v1/public/modules/"
+        )
+        pages = next(
+            module for module in payload["modules"] if module["key"] == "website_pages"
+        )
+        page_resource = next(
+            resource for resource in pages["resources"] if resource["key"] == "pages"
+        )
         self.assertTrue(page_resource["public_read"])
         self.assertEqual(page_resource["admin_endpoint"], "/api/v1/pages/")
 
@@ -520,7 +670,10 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 201, response.json())
         self.assertEqual(response.json()["latitude"], "27.712345")
         self.assertIn("27.712345%2C85.323456", response.json()["map_links"]["google"])
-        self.assertIn("destination=27.712345%2C85.323456", response.json()["directions_links"]["google"])
+        self.assertIn(
+            "destination=27.712345%2C85.323456",
+            response.json()["directions_links"]["google"],
+        )
 
         response = self.client.get(
             "/api/v1/locations/", HTTP_X_TENANT_KEY=self.tenant_key
@@ -528,7 +681,9 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200, response.json())
         self.assertEqual(len(response.json()), 1)
         location = response.json()[0]
-        self.assertEqual(location["directions"], "Use the entrance opposite the post office.")
+        self.assertEqual(
+            location["directions"], "Use the entrance opposite the post office."
+        )
         self.assertEqual(
             set(location["map_links"]), {"google", "apple", "openstreetmap"}
         )
@@ -591,8 +746,14 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertNotIn("application_email", response.json()[0])
 
         directory = self.client.get("/api/v1/admin/modules/", **headers)
-        team = next(module for module in directory.json() if module["key"] == "team_management")
-        posting = next(resource for resource in team["resources"] if resource["key"] == "job-postings")
+        team = next(
+            module for module in directory.json() if module["key"] == "team_management"
+        )
+        posting = next(
+            resource
+            for resource in team["resources"]
+            if resource["key"] == "job-postings"
+        )
         self.assertEqual(posting["admin_endpoint"], "/api/v1/admin/job-postings/")
         self.assertEqual(
             [state["value"] for state in posting["workflow"]],
@@ -821,11 +982,15 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(paid.status_code, 200, paid.json())
         with tenant_context(self.tenant_key):
             self.assertEqual(
-                resource_model("orders", "orders").objects.get(slug="order-1001").operational_status,
+                resource_model("orders", "orders")
+                .objects.get(slug="order-1001")
+                .operational_status,
                 "paid",
             )
             self.assertTrue(
-                resource_model("delivery", "deliveries").objects.filter(order_record_id=order.json()["id"]).exists()
+                resource_model("delivery", "deliveries")
+                .objects.filter(order_record_id=order.json()["id"])
+                .exists()
             )
 
         updated_order = self.client.patch(
@@ -981,7 +1146,9 @@ class TenantIsolationAPITests(TransactionTestCase):
             "/api/v1/admin/services/renamed-service/context/", **headers
         )
         self.assertEqual(moved_context.status_code, 200, moved_context.json())
-        self.assertEqual(moved_context.json()["notes"][0]["body"], "Follow up before launch.")
+        self.assertEqual(
+            moved_context.json()["notes"][0]["body"], "Follow up before launch."
+        )
 
         deleted = self.client.delete(
             "/api/v1/admin/services/renamed-service/", **headers
@@ -1001,7 +1168,9 @@ class TenantIsolationAPITests(TransactionTestCase):
             self.assertEqual(
                 CmsRecordActivity.objects.filter(
                     resource_path="services", record_slug="renamed-service"
-                ).first().event,
+                )
+                .first()
+                .event,
                 "deleted",
             )
 
@@ -1073,9 +1242,7 @@ class TenantIsolationAPITests(TransactionTestCase):
             )
             self.assertEqual(response.status_code, 201, response.json())
 
-        page = self.client.get(
-            "/api/v1/admin/services/?page=1&page_size=1", **headers
-        )
+        page = self.client.get("/api/v1/admin/services/?page=1&page_size=1", **headers)
         self.assertEqual(page.status_code, 200, page.json())
         self.assertEqual(page.json()["count"], 2)
         self.assertEqual(len(page.json()["results"]), 1)
@@ -1096,11 +1263,13 @@ class TenantIsolationAPITests(TransactionTestCase):
 
         imported = self.client.post(
             "/api/v1/admin/services/import/",
-            {"file": SimpleUploadedFile(
-                "services.csv",
-                b"title,slug,name,description\nImported service,imported-service,Imported service,From CSV\n",
-                content_type="text/csv",
-            )},
+            {
+                "file": SimpleUploadedFile(
+                    "services.csv",
+                    b"title,slug,name,description\nImported service,imported-service,Imported service,From CSV\n",
+                    content_type="text/csv",
+                )
+            },
             **headers,
         )
         self.assertEqual(imported.status_code, 201, imported.json())
@@ -1306,9 +1475,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(summary.json()["funnel"][0]["event_name"], "contact_submitted")
         modules = {item["key"]: item for item in summary.json()["modules"]}
         self.assertEqual(modules["website_pages"]["total"], 2)
-        self.assertEqual(
-            set(modules), set(self.tenant.enabled_modules) - {"analytics"}
-        )
+        self.assertEqual(set(modules), set(self.tenant.enabled_modules) - {"analytics"})
         self.assertEqual(
             summary.json()["module_totals"]["active_modules"], len(modules)
         )
@@ -1356,9 +1523,9 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(duplicate.status_code, 400, duplicate.json())
         with tenant_context(self.tenant_key):
             self.assertEqual(
-                resource_model("analytics", "events").objects.filter(
-                    client_event_id="event_retry_safe_123"
-                ).count(),
+                resource_model("analytics", "events")
+                .objects.filter(client_event_id="event_retry_safe_123")
+                .count(),
                 1,
             )
 
@@ -1492,7 +1659,11 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
 
         contact = next(
-            (module for module in directory.json() if module["key"] == "contact_management"),
+            (
+                module
+                for module in directory.json()
+                if module["key"] == "contact_management"
+            ),
             None,
         )
         self.assertIsNone(contact)
@@ -1628,6 +1799,109 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([page["slug"] for page in response.json()], ["published"])
 
+    @override_settings(PUBLIC_API_URL="https://api.example.test")
+    def test_posts_use_canonical_featured_media_and_guard_its_lifecycle(self):
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (96, 64), color="#17385d").save(image_bytes, "WEBP")
+        with tenant_context(self.tenant_key):
+            image_serializer = MediaBlockSerializer(
+                data={
+                    "title": "Design lab",
+                    "alt_text": "Students presenting work in the design lab",
+                    "file": SimpleUploadedFile(
+                        "design-lab.webp",
+                        image_bytes.getvalue(),
+                        content_type="image/webp",
+                    ),
+                }
+            )
+            self.assertTrue(image_serializer.is_valid(), image_serializer.errors)
+            image = image_serializer.save()
+            document_serializer = MediaBlockSerializer(
+                data={
+                    "title": "Prospectus",
+                    "file": SimpleUploadedFile(
+                        "prospectus.pdf",
+                        b"%PDF-1.7\n%%EOF",
+                        content_type="application/pdf",
+                    ),
+                }
+            )
+            self.assertTrue(
+                document_serializer.is_valid(), document_serializer.errors
+            )
+            document = document_serializer.save()
+
+        token = self.tenant_token()
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        response = self.client.post(
+            "/api/v1/posts/",
+            {
+                "title": "Design lab opens",
+                "slug": "design-lab-opens",
+                "status": "published",
+                "excerpt": "Students shared their work.",
+                "content": {"body": "The full story."},
+                "featured_media_id": str(image.asset_id),
+                "featured_image": "https://untrusted.example/ignored.webp",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(
+            str(response.data["featured_media_id"]), str(image.asset_id), response.data
+        )
+        self.assertEqual(response.data["featured_image"], "")
+        self.assertEqual(response.data["featured_media"]["kind"], "image")
+        self.assertEqual(response.data["featured_media"]["width"], 96)
+        self.assertEqual(
+            response.data["featured_media"]["url"],
+            f"https://api.example.test{image.file.url}",
+        )
+
+        public_response = self.client.get(
+            "/api/v1/posts/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(public_response.status_code, 200)
+        self.assertEqual(len(public_response.data), 1)
+        self.assertEqual(
+            str(public_response.data[0]["featured_media_id"]), str(image.asset_id)
+        )
+
+        from .views import MediaBlockViewSet
+
+        view = MediaBlockViewSet()
+        view.request = SimpleNamespace(tenant=self.tenant)
+        with self.assertRaisesMessage(
+            ValidationError, "This media asset is still used by the website."
+        ):
+            view.perform_destroy(image)
+
+        invalid = self.client.patch(
+            "/api/v1/posts/design-lab-opens/",
+            {"featured_media_id": str(document.asset_id)},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("Featured media must be an image", str(invalid.data))
+
+        cleared = self.client.patch(
+            "/api/v1/posts/design-lab-opens/",
+            {"featured_media_id": None},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(cleared.status_code, 200, cleared.data)
+        with tenant_context(self.tenant_key):
+            view.perform_destroy(image)
+            image.refresh_from_db()
+        self.assertEqual(image.status, MediaBlock.STATUS_ARCHIVED)
+
     def test_admin_frontend_reads_runtime_tenant_branding(self):
         response = self.client.get(
             "/api/v1/tenant-config/", HTTP_X_TENANT_KEY=self.tenant_key
@@ -1636,6 +1910,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.json()["tenant_key"], self.tenant_key)
         self.assertEqual(response.json()["admin_theme"]["brand_name"], "Test CMS")
         self.assertEqual(response.json()["module_preset"], "general_business")
+        self.assertEqual(response.json()["public_site_url"], "https://custom.example")
         self.assertIn("website_pages", response.json()["enabled_modules"])
         self.assertIn("blog", response.json()["enabled_modules"])
         self.assertEqual(
@@ -2025,6 +2300,304 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(navigation.status_code, 200)
         self.assertEqual(navigation.json()[0]["slug"], "public-menu")
         self.assertEqual(media.status_code, 200)
+
+    def test_media_serializer_inspects_images_and_protects_technical_metadata(self):
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (48, 32), color="#1d4ed8").save(image_bytes, "PNG")
+        payload = image_bytes.getvalue()
+        serializer = MediaBlockSerializer(
+            data={
+                "title": "School building",
+                "alt_text": "Students outside the school building",
+                "file": SimpleUploadedFile(
+                    "school-building.png", payload, content_type="image/png"
+                ),
+                "metadata": {
+                    "content_type": "text/plain",
+                    "kind": "document",
+                    "width": 1,
+                    "credit": "School archive",
+                },
+            }
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        metadata = serializer.validated_data["metadata"]
+        self.assertEqual(metadata["kind"], "image")
+        self.assertEqual(metadata["content_type"], "image/png")
+        self.assertEqual(metadata["width"], 48)
+        self.assertEqual(metadata["height"], 32)
+        self.assertEqual(metadata["size"], len(payload))
+        self.assertEqual(
+            metadata["checksum_sha256"], hashlib.sha256(payload).hexdigest()
+        )
+        self.assertEqual(metadata["credit"], "School archive")
+
+    def test_media_serializer_rejects_fake_images(self):
+        serializer = MediaBlockSerializer(
+            data={
+                "title": "Not an image",
+                "file": SimpleUploadedFile(
+                    "fake.png", b"plain text", content_type="image/png"
+                ),
+            }
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("file", serializer.errors)
+
+    @override_settings(PUBLIC_API_URL="https://api.example.test")
+    def test_manifest_resolves_referenced_media_and_delete_is_guarded(self):
+        from apps.tenants.site_manifest import build_site_manifest
+
+        from .views import MediaBlockViewSet
+
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (64, 40), color="#b87916").save(image_bytes, "WEBP")
+        with tenant_context(self.tenant_key):
+            serializer = MediaBlockSerializer(
+                data={
+                    "title": "Campus",
+                    "alt_text": "Students arriving at the campus",
+                    "file": SimpleUploadedFile(
+                        "campus.webp",
+                        image_bytes.getvalue(),
+                        content_type="image/webp",
+                    ),
+                }
+            )
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            media = serializer.save()
+
+        media_id = str(media.asset_id)
+        self.tenant.site_layout = {
+            "pages": {
+                "/": {
+                    "sections": [
+                        {
+                            "id": "campus",
+                            "type": "image",
+                            "props": {"media_id": media_id},
+                        }
+                    ]
+                }
+            }
+        }
+        self.tenant.site_hero = {
+            "mode": "custom",
+            "media_slots": {"hero_primary": {"media_id": media_id}},
+        }
+        self.tenant.site_draft_layout = self.tenant.site_layout
+        self.tenant.site_draft_hero = self.tenant.site_hero
+        self.tenant.save(
+            update_fields=[
+                "site_layout",
+                "site_draft_layout",
+                "site_hero",
+                "site_draft_hero",
+                "updated_at",
+            ]
+        )
+
+        manifest = build_site_manifest(self.tenant, preview=True)
+        asset = manifest["media"][media_id]
+        self.assertEqual(asset["url"], f"https://api.example.test{media.file.url}")
+        self.assertEqual(asset["kind"], "image")
+        self.assertEqual(asset["width"], 64)
+        self.assertEqual(asset["height"], 40)
+
+        view = MediaBlockViewSet()
+        view.request = SimpleNamespace(tenant=self.tenant)
+        with self.assertRaisesMessage(
+            ValidationError,
+            "This media asset is still used by the website.",
+        ):
+            view.perform_destroy(media)
+
+        stored_name = media.file.name
+        self.tenant.site_layout = {"pages": {}}
+        self.tenant.site_draft_layout = self.tenant.site_layout
+        self.tenant.site_hero = {}
+        self.tenant.site_draft_hero = {}
+        self.tenant.save(
+            update_fields=[
+                "site_layout",
+                "site_draft_layout",
+                "site_hero",
+                "site_draft_hero",
+                "updated_at",
+            ]
+        )
+        with tenant_context(self.tenant_key):
+            view.perform_destroy(media)
+            media.refresh_from_db()
+        self.assertEqual(media.status, MediaBlock.STATUS_ARCHIVED)
+        self.assertEqual(media.file.name, stored_name)
+        self.assertTrue(media.file.storage.exists(stored_name))
+
+    def test_tenant_editor_can_draft_preview_and_publish_only_media_placements(self):
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (80, 50), color="#17385d").save(image_bytes, "WEBP")
+        with tenant_context(self.tenant_key):
+            assets = []
+            for title in ("First campus", "Second campus"):
+                serializer = MediaBlockSerializer(
+                    data={
+                        "title": title,
+                        "alt_text": f"{title} photograph",
+                        "file": SimpleUploadedFile(
+                            f"{slugify(title)}.webp",
+                            image_bytes.getvalue(),
+                            content_type="image/webp",
+                        ),
+                    }
+                )
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+                assets.append(serializer.save())
+            document = MediaBlockSerializer(
+                data={
+                    "title": "Prospectus",
+                    "file": SimpleUploadedFile(
+                        "prospectus.pdf",
+                        b"%PDF-1.7\n%%EOF",
+                        content_type="application/pdf",
+                    ),
+                }
+            )
+            self.assertTrue(document.is_valid(), document.errors)
+            document_asset = document.save()
+
+        first_id, second_id = (str(item.asset_id) for item in assets)
+        self.tenant.site_layout = {
+            "pages": {
+                "/": {
+                    "sections": [
+                        {
+                            "id": "campus",
+                            "type": "image",
+                            "title": "Campus life",
+                            "body": "This copy must not be editable here.",
+                            "props": {
+                                "media_id": first_id,
+                                "preset": "editorial_wide",
+                            },
+                        }
+                    ]
+                }
+            }
+        }
+        self.tenant.site_draft_layout = copy.deepcopy(self.tenant.site_layout)
+        self.tenant.site_hero = {
+            "mode": "custom",
+            "source": "render(<Hero />);",
+            "media_slots": {
+                "hero_primary": {"media_id": first_id, "preset": "hero"}
+            },
+        }
+        self.tenant.site_draft_hero = copy.deepcopy(self.tenant.site_hero)
+        self.tenant.save()
+        TenantDomain.objects.using("default").get_or_create(
+            hostname="test-tenant.demo.bilzing.com",
+            defaults={
+                "tenant": self.tenant,
+                "kind": TenantDomain.DEMO,
+                "is_verified": True,
+                "is_primary": True,
+            },
+        )
+
+        editor_token = self.tenant_token(TenantRole.EDITOR)
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {editor_token}",
+        }
+        endpoint = "/api/v1/admin/site-media/"
+        response = self.client.get(endpoint, **headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["placements"]), 2)
+        placement = next(
+            item
+            for item in response.data["placements"]
+            if item["section_id"] == "campus"
+        )
+        self.assertEqual(placement["preset"]["key"], "editorial_wide")
+        self.assertEqual(placement["preset"]["aspect_ratio"], "3 / 2")
+        self.assertIn("80×50px", placement["warnings"][0])
+        hero_placement = next(
+            item
+            for item in response.data["placements"]
+            if item["section_type"] == "custom_hero"
+        )
+        self.assertEqual(hero_placement["preset"]["key"], "hero")
+        response = self.client.patch(
+            endpoint,
+            {
+                "placement_id": placement["id"],
+                "media_id": second_id,
+                "alt_mode": "override",
+                "alt_text": "Students entering the second campus building",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["has_unpublished_changes"])
+        self.tenant.refresh_from_db()
+        live_section = self.tenant.site_layout["pages"]["/"]["sections"][0]
+        draft_section = self.tenant.site_draft_layout["pages"]["/"]["sections"][0]
+        self.assertEqual(live_section["props"]["media_id"], first_id)
+        self.assertEqual(draft_section["props"]["media_id"], second_id)
+        self.assertEqual(draft_section["props"]["preset"], "editorial_wide")
+        self.assertEqual(
+            draft_section["props"]["alt_text"],
+            "Students entering the second campus building",
+        )
+        self.assertEqual(
+            draft_section["body"], "This copy must not be editable here."
+        )
+
+        response = self.client.post(
+            endpoint, {"action": "preview"}, format="json", **headers
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("preview=", response.data["preview_url"])
+        response = self.client.post(
+            endpoint, {"action": "publish"}, format="json", **headers
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(response.data["has_unpublished_changes"])
+        self.tenant.refresh_from_db()
+        live_section = self.tenant.site_layout["pages"]["/"]["sections"][0]
+        self.assertEqual(live_section["props"]["media_id"], second_id)
+        self.assertEqual(live_section["body"], "This copy must not be editable here.")
+        self.assertEqual(self.tenant.site_hero["source"], "render(<Hero />);")
+
+        response = self.client.patch(
+            endpoint,
+            {
+                "placement_id": placement["id"],
+                "media_id": str(document_asset.asset_id),
+                "alt_mode": "inherit",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("requires an image", str(response.data))
+
+        viewer_token = self.tenant_token(TenantRole.VIEWER)
+        response = self.client.patch(
+            endpoint,
+            {
+                "placement_id": placement["id"],
+                "media_id": first_id,
+                "alt_mode": "inherit",
+            },
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+            HTTP_AUTHORIZATION=f"Bearer {viewer_token}",
+        )
+        self.assertEqual(response.status_code, 403)
 
     def test_signed_admin_invitation_creates_global_login(self):
         with tenant_context(self.tenant_key):

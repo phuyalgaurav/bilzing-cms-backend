@@ -2,7 +2,8 @@
 
 from django.core.cache import cache
 
-from apps.cms.models import Navigation, Page
+from apps.cms.media import MEDIA_PRESETS, collect_media_ids, public_media_dto
+from apps.cms.models import MediaBlock, Navigation, Page
 from apps.cms.module_api import MODULE_APIS, module_api_payload
 from apps.cms.public_site import public_site_feature_payloads
 
@@ -78,25 +79,18 @@ def _configured_feature_pages(features, layout, hero, existing_paths):
 
 
 def _navigation_with_feature_pages(navigation, features, layout):
+    """Append only feature routes explicitly approved for global navigation."""
     output = dict(navigation)
     main = list(output.get("main", []))
     known_paths = {
         item.get("href") for item in main if isinstance(item, dict)
     }
     layout_pages = layout.get("pages", {}) if isinstance(layout, dict) else {}
-    content_priority = ["products", "services", "menu-items", "projects", "posts", "gallery-items", "events"]
-
-    def navigation_rank(feature):
-        resource = feature.get("read")
-        if resource in content_priority:
-            return content_priority.index(resource)
-        return 20 if resource else 30
-
-    for feature in sorted(features, key=navigation_rank):
+    for feature in features:
         configured = layout_pages.get(feature["path"], {})
         if not isinstance(configured, dict):
             configured = {}
-        if configured.get("show_in_navigation", True) is False:
+        if configured.get("show_in_navigation") is not True:
             continue
         if feature["path"] in known_paths:
             continue
@@ -123,6 +117,9 @@ def build_site_manifest(tenant, preview=False):
     alias = register_tenant_database(tenant.tenant_key)
     layout_value = tenant.site_draft_layout if preview else tenant.site_layout
     layout = layout_value if isinstance(layout_value, dict) else {}
+    navigation_options = layout.get("navigation", {})
+    if not isinstance(navigation_options, dict):
+        navigation_options = {}
     hero = (tenant.site_draft_hero if preview else tenant.site_hero) or {}
     features = public_site_feature_payloads(tenant, layout)
     with tenant_context(tenant.tenant_key):
@@ -134,6 +131,14 @@ def build_site_manifest(tenant, preview=False):
         navigation = {
             item.slug: item.items
             for item in Navigation.objects.using(alias).all().order_by("slug")
+        }
+        referenced_media_ids = collect_media_ids(layout) | collect_media_ids(hero)
+        media = {
+            str(item.asset_id): public_media_dto(item)
+            for item in MediaBlock.objects.using(alias).filter(
+                asset_id__in=referenced_media_ids,
+                status=MediaBlock.STATUS_ACTIVE,
+            )
         }
     navigation = _navigation_with_feature_pages(navigation, features, layout)
 
@@ -179,9 +184,14 @@ def build_site_manifest(tenant, preview=False):
             tenant.admin_theme,
         ),
         "navigation": navigation,
+        "navigation_options": {
+            "directory_enabled": navigation_options.get("directory_enabled") is True,
+        },
         "footer": (tenant.site_draft_footer if preview else tenant.site_footer) or {},
         "seo": (tenant.site_draft_seo if preview else tenant.site_seo) or {},
         "hero": hero,
+        "media": media,
+        "media_presets": MEDIA_PRESETS,
         "pages": [*content_pages, *feature_pages],
         "features": features,
         "modules": [

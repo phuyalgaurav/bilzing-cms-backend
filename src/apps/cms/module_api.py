@@ -44,6 +44,20 @@ _PRICE = _field("price", type="number")
 _NOTES = _field("notes", type="textarea")
 _DATE = _field("date", type="date")
 
+MEDIA_FIELD_NAMES = frozenset(
+    {
+        "avatar",
+        "cover_image",
+        "featured_image",
+        "image",
+        "logo",
+        "og_image",
+        "photo",
+    }
+)
+MEDIA_LIST_FIELD_NAMES = frozenset({"gallery", "images"})
+MEDIA_URL_FIELDS = frozenset({("GalleryItems", "url")})
+
 
 def _workflow(*states):
     return tuple((state, state.replace("_", " ").title()) for state in states)
@@ -152,8 +166,8 @@ RESOURCE_FIELD_OVERRIDES = {
     "membership-plans": (_field("name", required=True), _DESCRIPTION, _PRICE, _field("interval"), _STATUS),
     "memberships": (_field("customer", required=True), _field("plan"), _DATE, _STATUS),
     "documents": (_field("name", required=True), _URL, _field("file_type"), _DESCRIPTION),
-    "albums": (_field("name", required=True), _DESCRIPTION, _URL),
-    "gallery-items": (_field("name", required=True), _URL, _field("alt_text"), _DESCRIPTION),
+    "albums": (_field("name", required=True), _DESCRIPTION, _field("url", type="media")),
+    "gallery-items": (_field("name", required=True), _field("url", type="media"), _field("alt_text"), _DESCRIPTION),
     "projects": (_field("name", required=True), _DESCRIPTION, _URL, _STATUS),
     "locations": (
         _field("name", required=True),
@@ -236,7 +250,7 @@ def _model_fields(model, excluded=()):
         elif isinstance(field, models.FileField):
             field_type = "file"
         elif isinstance(field, models.JSONField):
-            field_type = "json"
+            field_type = "media_list" if field.name in MEDIA_LIST_FIELD_NAMES else "json"
         elif isinstance(field, models.BooleanField):
             field_type = "boolean"
         elif isinstance(field, models.DateTimeField):
@@ -248,7 +262,12 @@ def _model_fields(model, excluded=()):
         elif isinstance(field, models.EmailField):
             field_type = "email"
         elif isinstance(field, models.URLField):
-            field_type = "url"
+            field_type = (
+                "media"
+                if field.name in MEDIA_FIELD_NAMES
+                or (model.__name__, field.name) in MEDIA_URL_FIELDS
+                else "url"
+            )
         elif isinstance(field, (models.DecimalField, models.IntegerField)):
             field_type = "number"
         elif isinstance(field, models.TextField):

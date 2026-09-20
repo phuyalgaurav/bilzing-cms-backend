@@ -1,6 +1,8 @@
 """Backend-owned catalog for visitor-facing module pages."""
 
 from dataclasses import asdict, dataclass
+import re
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,30 @@ def _page_config(layout, path):
     return value if isinstance(value, dict) else {}
 
 
+def _public_path(value, fallback):
+    """Allow a tenant to rename a generated route without changing its API."""
+    candidate = str(value or "").strip()
+    if not candidate:
+        return fallback
+    parsed = urlsplit(candidate)
+    if (
+        parsed.scheme
+        or parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path.startswith("/")
+        or "//" in parsed.path
+    ):
+        return fallback
+    normalized = parsed.path.rstrip("/") or "/"
+    if not re.fullmatch(
+        r"/(?:[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*)?",
+        normalized,
+    ):
+        return fallback
+    return normalized
+
+
 def public_site_feature_payloads(tenant, layout=None, *, include_unavailable=False):
     """Return routes that are safe for this tenant and their presentation controls."""
     from apps.tenants.capabilities import public_resource_allowed
@@ -85,6 +111,7 @@ def public_site_feature_payloads(tenant, layout=None, *, include_unavailable=Fal
         if not include_unavailable and not enabled:
             continue
         payload = asdict(feature)
+        payload["path"] = _public_path(config.get("public_path"), feature.path)
         payload["submitLabel"] = payload.pop("submit_label") or None
         payload["relatedOptions"] = payload.pop("related_options") or {}
         payload["read"] = feature.read or None
@@ -99,7 +126,10 @@ def public_site_feature_payloads(tenant, layout=None, *, include_unavailable=Fal
                 "createAvailable": create_available,
                 "showRead": config.get("show_read", True) is not False,
                 "showCreate": config.get("show_create", True) is not False,
-                "showInNavigation": config.get("show_in_navigation", True) is not False,
+                # A capability can be public without becoming global navigation.
+                # Only an explicit page-level opt-in may advertise a generated
+                # feature route; authored Navigation records remain independent.
+                "showInNavigation": config.get("show_in_navigation") is True,
                 "navigationLabel": str(config.get("navigation_label") or config.get("title") or feature.title),
             }
         )

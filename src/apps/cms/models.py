@@ -1,3 +1,5 @@
+import uuid
+
 from django.db import models
 
 from apps.base.models import TimeAuditModel
@@ -70,6 +72,13 @@ class PublishableTenantModel(TenantModel):
 class Page(PublishableTenantModel):
     excerpt = models.TextField(blank=True)
     featured_image = models.URLField(blank=True)
+    featured_media = models.ForeignKey(
+        "MediaBlock",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="featured_pages",
+    )
     content = models.JSONField(default=dict, blank=True)
     seo = models.JSONField(default=dict, blank=True)
 
@@ -82,6 +91,13 @@ class Post(PublishableTenantModel):
     content = models.JSONField(default=dict, blank=True)
     author_name = models.CharField(max_length=150, blank=True)
     featured_image = models.URLField(blank=True)
+    featured_media = models.ForeignKey(
+        "MediaBlock",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="featured_posts",
+    )
     tags = models.JSONField(default=list, blank=True)
 
     def __str__(self):
@@ -98,9 +114,17 @@ class Navigation(TenantModel):
 
 
 class MediaBlock(TenantModel):
+    STATUS_ACTIVE = "active"
+    STATUS_ARCHIVED = "archived"
+    STATUS_CHOICES = ((STATUS_ACTIVE, "Active"), (STATUS_ARCHIVED, "Archived"))
+
+    asset_id = models.UUIDField(default=uuid.uuid4, editable=False, unique=True)
     title = models.CharField(max_length=255, blank=True)
     file = models.FileField(upload_to="media/%Y/%m/")
     alt_text = models.CharField(max_length=255, blank=True)
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, default=STATUS_ACTIVE
+    )
     metadata = models.JSONField(default=dict, blank=True)
 
     def __str__(self):

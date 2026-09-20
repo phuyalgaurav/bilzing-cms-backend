@@ -3,9 +3,9 @@ from base64 import b64decode
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from django.core import mail
-from django.core import signing
 from django.contrib.auth.hashers import make_password
+from django.core import mail, signing
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -17,18 +17,23 @@ from apps.users.models import CustomUser
 from config.r2 import normalize_r2_endpoint
 
 from .admin import MODULE_GROUPS, TenantSiteAdmin, TenantSiteAdminForm
+from .cache_invalidation import notify_shared_consumer_cache
 from .context import get_current_tenant_key
 from .models import TenantDomain, TenantSite, tenant_branding_upload_path
-from .modules import BASE_MODULES, MODULE_CATALOG, configuration_payload, resolve_modules
+from .modules import (
+    BASE_MODULES,
+    MODULE_CATALOG,
+    configuration_payload,
+    resolve_modules,
+)
 from .presentation import normalized_sidebar_navigation
-from .storage import TenantBrandingStorage
-from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
 from .site_manifest import (
     _configured_feature_pages,
     _navigation_with_feature_pages,
     _section_list,
 )
-from .cache_invalidation import notify_shared_consumer_cache
+from .storage import TenantBrandingStorage
+from .theme import DEFAULT_ADMIN_THEME, default_admin_theme
 
 
 class R2ConfigurationTests(SimpleTestCase):
@@ -107,6 +112,40 @@ class SharedConsumerCacheInvalidationTests(SimpleTestCase):
 
 
 class PublicSiteFeatureTests(SimpleTestCase):
+    def test_every_shared_runtime_demo_has_valid_custom_hero_source(self):
+        from apps.cms.hero_validation import hero_source_error
+        from apps.tenants.management.commands.seed_shared_runtime_demo import (
+            TENANTS,
+            sandbox_hero,
+        )
+
+        for definition in TENANTS:
+            with self.subTest(tenant=definition["key"]):
+                self.assertEqual(
+                    hero_source_error(sandbox_hero(definition)["source"]), ""
+                )
+
+    def test_school_demo_publishes_only_intentional_feature_routes(self):
+        from apps.cms.public_site import public_site_feature_payloads
+        from apps.tenants.management.commands.school_demo import SCHOOL_TENANT
+
+        tenant = SimpleNamespace(
+            enabled_modules=SCHOOL_TENANT["modules"], public_capabilities={}
+        )
+        features = public_site_feature_payloads(
+            tenant, SCHOOL_TENANT["layout"]
+        )
+
+        self.assertEqual(
+            {feature["path"] for feature in features},
+            {"/about", "/admissions", "/contact", "/news"},
+        )
+        about = next(feature for feature in features if feature["path"] == "/about")
+        self.assertFalse(about["showRead"])
+        news = next(feature for feature in features if feature["path"] == "/news")
+        self.assertEqual(news["read"], "posts")
+        self.assertTrue(news["detail"])
+
     def test_public_theme_does_not_inherit_admin_width_keywords(self):
         from apps.tenants.theme import normalized_site_theme, validate_site_theme
 
@@ -114,6 +153,38 @@ class PublicSiteFeatureTests(SimpleTestCase):
         self.assertEqual(theme["content_width"], "100%")
         self.assertEqual(theme["primary_color"], "#123456")
         self.assertEqual(validate_site_theme({}, {"content_width": "wide"})["content_width"], "100%")
+        self.assertEqual(
+            validate_site_theme({"presentation_style": "catalog"})[
+                "presentation_style"
+            ],
+            "catalog",
+        )
+
+    def test_public_theme_enforces_semantic_text_contrast(self):
+        from apps.tenants.theme import validate_site_theme
+
+        theme = validate_site_theme({})
+        self.assertEqual(theme["muted_text_color"], "#5f6978")
+        self.assertEqual(
+            validate_site_theme({"content_gutter": "clamp(20px, 4vw, 56px)"})["content_gutter"],
+            "clamp(20px, 4vw, 56px)",
+        )
+        with self.assertRaises(DjangoValidationError) as low_body:
+            validate_site_theme({"text_color": "#777777", "background_color": "#888888"})
+        self.assertIn("body text on the page background", " ".join(low_body.exception.messages))
+        with self.assertRaises(DjangoValidationError) as low_footer:
+            validate_site_theme({"surface_color": "#ffffff", "secondary_color": "#f8f8f8"})
+        self.assertIn("CTA and footer text", " ".join(low_footer.exception.messages))
+        with self.assertRaises(DjangoValidationError) as transparent:
+            validate_site_theme({"muted_text_color": "rgba(95, 105, 120, 0.5)"})
+        self.assertIn("must be opaque colors", " ".join(transparent.exception.messages))
+        with self.assertRaises(DjangoValidationError) as catalog:
+            validate_site_theme({
+                "presentation_style": "catalog",
+                "primary_color": "#eeeeee",
+                "accent_color": "#ffffff",
+            })
+        self.assertIn("catalog actions", " ".join(catalog.exception.messages))
 
     def test_every_visitor_page_uses_a_real_public_module_capability(self):
         from apps.cms.module_api import MODULE_APIS
@@ -146,6 +217,7 @@ class PublicSiteFeatureTests(SimpleTestCase):
                         "title": "What we do",
                         "description": "Choose a service.",
                         "show_read": False,
+                        "public_path": "/work",
                     },
                     "/services/categories": {"enabled": False},
                 }
@@ -153,14 +225,37 @@ class PublicSiteFeatureTests(SimpleTestCase):
             include_unavailable=True,
         )
 
-        services = next(item for item in features if item["path"] == "/services")
+        services = next(item for item in features if item["path"] == "/work")
         categories = next(
             item for item in features if item["path"] == "/services/categories"
         )
         self.assertEqual(services["title"], "What we do")
         self.assertEqual(services["description"], "Choose a service.")
         self.assertFalse(services["showRead"])
+        self.assertFalse(services["showInNavigation"])
         self.assertFalse(categories["enabled"])
+
+    def test_feature_catalog_rejects_unsafe_public_path_override(self):
+        from apps.cms.public_site import public_site_feature_payloads
+
+        tenant = SimpleNamespace(
+            enabled_modules=["service_catalog"], public_capabilities={}
+        )
+        for unsafe in (
+            "https://example.test/work",
+            "//example.test/work",
+            "/work?preview=1",
+            "/../work",
+            "/News",
+            "/news story",
+        ):
+            with self.subTest(public_path=unsafe):
+                features = public_site_feature_payloads(
+                    tenant,
+                    {"pages": {"/services": {"public_path": unsafe}}},
+                )
+                services = next(item for item in features if item["read"] == "services")
+                self.assertEqual(services["path"], "/services")
 
     def test_nested_feature_configuration_becomes_a_manifest_page(self):
         feature = {
@@ -191,7 +286,7 @@ class PublicSiteFeatureTests(SimpleTestCase):
         self.assertEqual(pages[0]["title"], "Shop by category")
         self.assertEqual(pages[0]["sections"][0]["id"], "category-intro")
 
-    def test_automatic_navigation_prioritizes_content_without_reordering_configured_links(self):
+    def test_feature_capabilities_do_not_automatically_expand_navigation(self):
         navigation = _navigation_with_feature_pages(
             {"main": [{"label": "Contact", "href": "/contact"}]},
             [
@@ -203,10 +298,10 @@ class PublicSiteFeatureTests(SimpleTestCase):
         )
         self.assertEqual(
             [item["href"] for item in navigation["main"]],
-            ["/contact", "/menu", "/offers", "/newsletter"],
+            ["/contact"],
         )
 
-    def test_feature_pages_are_in_navigation_by_default_and_can_be_hidden(self):
+    def test_feature_pages_require_explicit_navigation_opt_in(self):
         features = [
             {"path": "/services", "title": "What we do"},
             {"path": "/services/categories", "title": "Service categories"},
@@ -215,6 +310,7 @@ class PublicSiteFeatureTests(SimpleTestCase):
             "pages": {
                 "/services": {
                     "navigation_label": "Services",
+                    "show_in_navigation": True,
                 },
                 "/services/categories": {"show_in_navigation": False},
             }
@@ -232,6 +328,15 @@ class PublicSiteFeatureTests(SimpleTestCase):
             "/services/categories", {item["href"] for item in navigation["main"]}
         )
         self.assertEqual(repeated, navigation)
+
+    def test_unconfigured_feature_pages_stay_out_of_navigation(self):
+        navigation = _navigation_with_feature_pages(
+            {"main": [{"label": "Home", "href": "/"}]},
+            [{"path": "/portfolio", "title": "Portfolio", "read": "projects"}],
+            {},
+        )
+
+        self.assertEqual(navigation["main"], [{"label": "Home", "href": "/"}])
 
 
 class TenantCleanupTests(SimpleTestCase):

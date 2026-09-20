@@ -9,20 +9,26 @@ from rest_framework_simplejwt.serializers import (
     TokenObtainSerializer,
     TokenRefreshSerializer,
 )
-from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
     OutstandingToken,
 )
+from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.tenants.capabilities import ROLE_ACTION_CHOICES, ROLE_CHOICES
+from apps.tenants.modules import MODULE_CATALOG
 from apps.tenants.services.account_email import (
     password_reset_version,
     send_member_invitation,
     send_member_password_reset,
 )
-from apps.tenants.capabilities import ROLE_ACTION_CHOICES, ROLE_CHOICES
-from apps.tenants.modules import MODULE_CATALOG
 
+from .media import (
+    TECHNICAL_METADATA_FIELDS,
+    inspect_media_file,
+    media_usage,
+    public_media_dto,
+)
 from .models import (
     CmsRecordActivity,
     CmsRecordAttachment,
@@ -148,16 +154,74 @@ class CmsRecordActivitySerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class PageSerializer(serializers.ModelSerializer):
+class FeaturedMediaSerializer(serializers.ModelSerializer):
+    featured_media_id = serializers.SlugRelatedField(
+        source="featured_media",
+        slug_field="asset_id",
+        queryset=MediaBlock.objects.filter(status=MediaBlock.STATUS_ACTIVE),
+        allow_null=True,
+        required=False,
+    )
+    featured_media = serializers.SerializerMethodField()
+
+    def get_featured_media(self, instance):
+        media = instance.featured_media
+        return public_media_dto(media) if media else None
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        media = attrs.get("featured_media")
+        if media and (
+            not isinstance(media.metadata, dict)
+            or media.metadata.get("kind") != "image"
+        ):
+            raise serializers.ValidationError(
+                {"featured_media_id": "Featured media must be an image."}
+            )
+        return attrs
+
+
+class PageSerializer(FeaturedMediaSerializer):
     class Meta:
         model = Page
-        fields = "__all__"
+        fields = (
+            "id",
+            "title",
+            "slug",
+            "status",
+            "published_at",
+            "excerpt",
+            "featured_image",
+            "featured_media_id",
+            "featured_media",
+            "content",
+            "seo",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "featured_image", "created_at", "updated_at")
 
 
-class PostSerializer(serializers.ModelSerializer):
+class PostSerializer(FeaturedMediaSerializer):
     class Meta:
         model = Post
-        fields = "__all__"
+        fields = (
+            "id",
+            "title",
+            "slug",
+            "status",
+            "published_at",
+            "excerpt",
+            "content",
+            "author_name",
+            "featured_image",
+            "featured_media_id",
+            "featured_media",
+            "tags",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "featured_image", "created_at", "updated_at")
 
 
 class NavigationSerializer(serializers.ModelSerializer):
@@ -167,9 +231,48 @@ class NavigationSerializer(serializers.ModelSerializer):
 
 
 class MediaBlockSerializer(serializers.ModelSerializer):
+    usage = serializers.SerializerMethodField()
+
     class Meta:
         model = MediaBlock
         fields = "__all__"
+        read_only_fields = ("asset_id", "status", "usage")
+
+    def get_usage(self, instance):
+        request = self.context.get("request")
+        tenant = getattr(request, "tenant", None)
+        return media_usage(tenant, instance.asset_id) if tenant else []
+
+    def validate_metadata(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Metadata must be a JSON object.")
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        uploaded_file = attrs.get("file")
+        current_metadata = self.instance.metadata if self.instance else {}
+        if not isinstance(current_metadata, dict):
+            current_metadata = {}
+        supplied_metadata = attrs.get("metadata", current_metadata)
+        metadata = {
+            key: value
+            for key, value in supplied_metadata.items()
+            if key not in TECHNICAL_METADATA_FIELDS
+        }
+
+        if uploaded_file:
+            metadata.update(inspect_media_file(uploaded_file))
+        else:
+            metadata.update(
+                {
+                    key: current_metadata[key]
+                    for key in TECHNICAL_METADATA_FIELDS
+                    if key in current_metadata
+                }
+            )
+        attrs["metadata"] = metadata
+        return attrs
 
 
 class TenantMemberSerializer(serializers.ModelSerializer):

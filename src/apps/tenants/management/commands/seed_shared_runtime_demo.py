@@ -1,6 +1,20 @@
-from django.core.management.base import BaseCommand
+import copy
+import uuid
+from pathlib import Path
 
-from apps.cms.models import Navigation, Page, TenantMember, TenantRole
+from django.core.files import File
+from django.core.management.base import BaseCommand
+from django.utils import timezone
+
+from apps.cms.media import inspect_media_file
+from apps.cms.models import (
+    MediaBlock,
+    Navigation,
+    Page,
+    Post,
+    TenantMember,
+    TenantRole,
+)
 from apps.cms.resource_models import resource_model
 from apps.tenants.capabilities import role_permissions_for
 from apps.tenants.context import tenant_context
@@ -10,6 +24,7 @@ from apps.tenants.tasks import provision_tenant_task
 from apps.tenants.theme import default_admin_theme
 from apps.users.models import CustomUser
 
+from .school_demo import SCHOOL_TENANT, school_hero
 
 LOCAL_ADMIN_PASSWORD = "local-admin-1234"
 
@@ -30,6 +45,7 @@ TENANTS = (
             "muted_text_color": "#5e6872", "border_radius": "0.25rem",
             "font_family": "Arial", "heading_font_family": "Georgia",
             "content_width": "100%", "content_gutter": "28px",
+            "presentation_style": "services",
         },
         "layout": {
             "pages": {
@@ -64,6 +80,7 @@ TENANTS = (
             "muted_text_color": "#abab9f", "border_radius": "1.5rem",
             "font_family": "Arial", "heading_font_family": "Arial Black",
             "content_width": "100%", "content_gutter": "28px",
+            "presentation_style": "catalog",
         },
         "layout": {
             "pages": {
@@ -83,10 +100,19 @@ TENANTS = (
             ("recovery slide", "Soft support after long miles and hard efforts."),
         ),
     },
+    SCHOOL_TENANT,
 )
 
 
-def sandbox_hero(definition):
+def sandbox_hero(definition, media_ids=None):
+    if definition.get("hero_style") == "school":
+        hero = school_hero()
+        media_id = (media_ids or {}).get("campus-hero")
+        if media_id:
+            hero["media_slots"] = {
+                "hero_primary": {"media_id": media_id, "preset": "hero"},
+            }
+        return hero
     lead = definition["layout"]["pages"]["/"]["sections"][0]
     background = definition["theme"]["secondary_color"]
     accent = definition["theme"]["accent_color"]
@@ -96,7 +122,7 @@ def sandbox_hero(definition):
         "sdk_version": "1",
         "source": f'''const Hero = () => {{
   const [opening, setOpening] = React.useState(false);
-  const [cta, setCta] = React.useState({{{{label:"Contact us",href:"/contact"}}}});
+  const [cta, setCta] = React.useState({{label:"Contact us",href:"/contact"}});
   React.useEffect(() => {{ bilzing.cta.get().then(setCta).catch(() => undefined); }}, []);
   return <main style={{{{boxSizing:"border-box",minHeight:"100vh",display:"grid",placeItems:"center",padding:"clamp(40px,8vw,110px)",background:"{background}",color:"white",fontFamily:"system-ui,sans-serif"}}}}>
     <div style={{{{width:"min(960px,100%)"}}}}>
@@ -112,14 +138,15 @@ render(<Hero />);''',
 
 
 class Command(BaseCommand):
-    help = "Create two idempotent local tenants for shared-runtime browser testing."
+    help = "Create idempotent local tenants for shared-runtime browser testing."
 
     def handle(self, *args, **options):
         for definition in TENANTS:
             tenant = self._upsert_tenant(definition)
             provision_tenant_task.run(tenant.pk)
             alias = register_tenant_database(tenant.tenant_key)
-            self._seed_database(tenant, alias, definition)
+            media_ids = self._seed_database(tenant, alias, definition)
+            self._publish_composition(tenant, definition, media_ids)
             self.stdout.write(self.style.SUCCESS(
                 f"{definition['host']}: {tenant.name} ({tenant.tenant_key}); "
                 f"admin: {tenant.admin_url}"
@@ -174,6 +201,7 @@ class Command(BaseCommand):
 
     def _seed_database(self, tenant, alias, definition):
         with tenant_context(tenant.tenant_key):
+            media_ids = self._seed_media(tenant, alias, definition)
             for role, _label in TenantRole.ROLE_CHOICES:
                 TenantRole.objects.using(alias).update_or_create(
                     name=role,
@@ -183,10 +211,11 @@ class Command(BaseCommand):
                 email=tenant.admin_email,
                 defaults={"role": TenantRole.SUPER_ADMIN, "is_active": True},
             )
-            for title, slug, excerpt in (
-                ("Home", "home", definition["layout"]["pages"]["/"]["sections"][0]["body"]),
-                ("About", "about", f"Learn about {tenant.name}."),
-            ):
+            page_titles = definition.get("page_titles", {"home": "Home", "about": "About"})
+            for slug, title in page_titles.items():
+                path = "/" if slug == "home" else f"/{slug}"
+                first_section = definition["layout"]["pages"][path]["sections"][0]
+                excerpt = first_section.get("body") or f"Learn about {tenant.name}."
                 Page.objects.using(alias).update_or_create(
                     slug=slug,
                     defaults={
@@ -195,12 +224,46 @@ class Command(BaseCommand):
                         "seo": {"title": f"{title} | {tenant.name}", "description": excerpt},
                     },
                 )
+            legacy_page_slugs = set(definition.get("legacy_page_slugs", []))
+            legacy_page_slugs.difference_update(page_titles)
+            if legacy_page_slugs:
+                Page.objects.using(alias).filter(
+                    slug__in=legacy_page_slugs
+                ).delete()
             Navigation.objects.using(alias).update_or_create(
                 slug="main",
-                defaults={"name": "Main navigation", "items": [
+                defaults={"name": "Main navigation", "items": definition.get("navigation", [
                     {"label": "Home", "href": "/"}, {"label": "About", "href": "/about"},
-                ]},
+                ])},
             )
+            for post in definition.get("posts", []):
+                media = MediaBlock.objects.using(alias).get(
+                    asset_id=media_ids[post["media_key"]]
+                )
+                Post.objects.using(alias).update_or_create(
+                    slug=post["slug"],
+                    defaults={
+                        "title": post["title"],
+                        "status": Post.STATUS_PUBLISHED,
+                        "published_at": timezone.now(),
+                        "excerpt": post["excerpt"],
+                        "content": {"body": post["body"]},
+                        "author_name": post["author"],
+                        "featured_media": media,
+                        "tags": ["School news"],
+                    },
+                )
+            seeded_post_slugs = {
+                post["slug"] for post in definition.get("posts", [])
+            }
+            legacy_post_slugs = set(definition.get("legacy_post_slugs", []))
+            legacy_post_slugs.difference_update(seeded_post_slugs)
+            if legacy_post_slugs:
+                Post.objects.using(alias).filter(
+                    slug__in=legacy_post_slugs
+                ).delete()
+            if not definition.get("records"):
+                return media_ids
             module_key, resource_key = (
                 ("service_catalog", "services")
                 if "service_catalog" in tenant.enabled_modules
@@ -216,3 +279,80 @@ class Command(BaseCommand):
                         "visibility": model.VISIBILITY_PUBLIC, "sort_order": position,
                     },
                 )
+            return media_ids
+
+    def _seed_media(self, tenant, alias, definition):
+        media_ids = {}
+        asset_root = Path(__file__).with_name("assets") / "everest-valley"
+        for asset in definition.get("media", []):
+            asset_id = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"bilzing:{tenant.tenant_key}:media:{asset['key']}",
+            )
+            source_path = asset_root / asset["filename"]
+            if not source_path.is_file():
+                raise FileNotFoundError(f"Demo media asset is missing: {source_path}")
+            with source_path.open("rb") as source:
+                inspected_file = File(source, name=asset["filename"])
+                metadata = {
+                    **inspect_media_file(inspected_file),
+                    "seed_key": asset["key"],
+                }
+                media = (
+                    MediaBlock.objects.using(alias)
+                    .filter(asset_id=asset_id)
+                    .first()
+                    or MediaBlock(asset_id=asset_id)
+                )
+                existing_metadata = (
+                    media.metadata if isinstance(media.metadata, dict) else {}
+                )
+                file_changed = (
+                    existing_metadata.get("checksum_sha256")
+                    != metadata["checksum_sha256"]
+                    or not media.file
+                )
+                if file_changed:
+                    if media.file:
+                        media.file.delete(save=False)
+                    media.file.save(asset["filename"], inspected_file, save=False)
+                media.title = asset["title"]
+                media.alt_text = asset["alt"]
+                media.status = MediaBlock.STATUS_ACTIVE
+                media.metadata = metadata
+                media.save(using=alias)
+            media_ids[asset["key"]] = str(asset_id)
+        return media_ids
+
+    def _publish_composition(self, tenant, definition, media_ids):
+        def materialize(value):
+            if isinstance(value, list):
+                return [materialize(item) for item in value]
+            if not isinstance(value, dict):
+                return value
+            output = {
+                key: materialize(item)
+                for key, item in value.items()
+                if key != "media_key"
+            }
+            media_key = value.get("media_key")
+            if media_key:
+                output["media_id"] = media_ids[media_key]
+            return output
+
+        layout = materialize(copy.deepcopy(definition["layout"]))
+        hero = sandbox_hero(definition, media_ids)
+        tenant.site_layout = layout
+        tenant.site_draft_layout = copy.deepcopy(layout)
+        tenant.site_hero = hero
+        tenant.site_draft_hero = copy.deepcopy(hero)
+        tenant.save(
+            using="default",
+            update_fields=[
+                "site_layout",
+                "site_draft_layout",
+                "site_hero",
+                "site_draft_hero",
+                "updated_at",
+            ],
+        )

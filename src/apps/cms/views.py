@@ -1,33 +1,26 @@
 import copy
 import csv
 import json
+import uuid
 from io import StringIO
 from urllib.parse import urlsplit
 
-from django.http import HttpResponse
 from django.conf import settings
-from django.core import signing
 from django.contrib.auth.hashers import check_password, make_password
-from django.utils.text import slugify
+from django.core import signing
 from django.db import transaction
 from django.db.models import Q
+from django.http import HttpResponse
 from django.utils import timezone
+from django.utils.cache import patch_cache_control, patch_vary_headers
+from django.utils.text import slugify
 from rest_framework import filters, pagination, status, viewsets
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
-from django.utils.cache import patch_cache_control, patch_vary_headers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from apps.tenants.modules import MODULE_CATALOG
-from apps.tenants.domains import normalize_hostname
-from apps.tenants.models import TenantDomain
-from apps.tenants.site_manifest import build_site_manifest
-from apps.tenants.theme import validate_site_theme
-from apps.tenants.context import tenant_context
-from apps.tenants.databases import register_tenant_database
-from apps.users.models import CustomUser
 from apps.tenants.capabilities import (
     ROLE_ACTION_CHOICES,
     ROLE_CHOICES,
@@ -37,9 +30,26 @@ from apps.tenants.capabilities import (
     role_permissions_from_selections,
     role_policy_selection,
 )
+from apps.tenants.context import tenant_context
+from apps.tenants.databases import register_tenant_database
+from apps.tenants.domains import normalize_hostname, runtime_url
+from apps.tenants.models import TenantDomain, TenantSite
+from apps.tenants.modules import MODULE_CATALOG
+from apps.tenants.site_manifest import build_site_manifest
+from apps.tenants.theme import validate_site_theme
+from apps.users.models import CustomUser
 
-from .audit import delete_record_context, move_record_context, record_activity
 from .analytics import analytics_summary
+from .audit import delete_record_context, move_record_context, record_activity
+from .hero_validation import hero_source_error
+from .media import (
+    collect_media_ids,
+    media_preset_warnings,
+    media_usage,
+    public_media_dto,
+    replace_site_media_placement,
+    site_media_placement_targets,
+)
 from .models import (
     CmsRecordActivity,
     CmsRecordAttachment,
@@ -53,13 +63,6 @@ from .models import (
     TenantMember,
     TenantRole,
 )
-from .resource_models import (
-    AnalyticsEvents,
-    AttendanceRecords,
-    DocumentVersions,
-    StockMovements,
-    resource_model,
-)
 from .module_api import (
     CANONICAL_RESOURCE_PATHS,
     MODULE_APIS,
@@ -67,53 +70,59 @@ from .module_api import (
     resource_transition_timestamp,
     resource_workflow,
 )
-from .public_site import public_site_feature_payloads
 from .permissions import (
     HasResourceAction,
+    IsPlatformDeveloper,
     IsTenantAdmin,
     IsTenantEditor,
-    IsPlatformDeveloper,
     IsTenantViewer,
     PublicReadOrResourceAction,
     TenantAdminAPIContentPermission,
-    TenantContentPermission,
     has_tenant_action,
     require_lifecycle_action,
     require_tenant_action,
 )
-from .workflows import run_connected_workflow
+from .public_site import public_site_feature_payloads
+from .resource_models import (
+    AnalyticsEvents,
+    AttendanceRecords,
+    DocumentVersions,
+    StockMovements,
+    resource_model,
+)
+from .resource_serializers import (
+    AttendanceRecordsSerializer,
+    DocumentVersionsSerializer,
+    StockMovementsSerializer,
+    resource_serializer,
+)
+from .serializers import (
+    AcceptTenantInvitationSerializer,
+    CmsRecordActivitySerializer,
+    CmsRecordAttachmentSerializer,
+    CmsRecordNoteSerializer,
+    CmsRecordTagSerializer,
+    MediaBlockSerializer,
+    NavigationSerializer,
+    PageSerializer,
+    PostSerializer,
+    TenantMemberSerializer,
+    TenantPasswordResetConfirmSerializer,
+    TenantPasswordResetRequestSerializer,
+    TenantRolePolicySerializer,
+    TenantTokenObtainPairSerializer,
+    TenantTokenRefreshSerializer,
+)
 from .throttling import (
+    RATE_LIMIT_POLICIES,
     AdminMutationThrottle,
     AuthenticationThrottle,
     InvitationThrottle,
     PasswordRecoveryThrottle,
     PublicReadThrottle,
     TenantClientThrottle,
-    RATE_LIMIT_POLICIES,
 )
-from .serializers import (
-    AcceptTenantInvitationSerializer,
-    MediaBlockSerializer,
-    NavigationSerializer,
-    PageSerializer,
-    PostSerializer,
-    TenantMemberSerializer,
-    TenantRolePolicySerializer,
-    TenantPasswordResetConfirmSerializer,
-    TenantPasswordResetRequestSerializer,
-    TenantTokenObtainPairSerializer,
-    TenantTokenRefreshSerializer,
-    CmsRecordActivitySerializer,
-    CmsRecordAttachmentSerializer,
-    CmsRecordNoteSerializer,
-    CmsRecordTagSerializer,
-)
-from .resource_serializers import resource_serializer
-from .resource_serializers import (
-    AttendanceRecordsSerializer,
-    DocumentVersionsSerializer,
-    StockMovementsSerializer,
-)
+from .workflows import run_connected_workflow
 
 
 def enabled_module_contract(request, module_key):
@@ -335,6 +344,14 @@ class TenantAdminConfigView(APIView):
 
     def get(self, request):
         tenant = request.tenant
+        public_domain = (
+            tenant.domains.filter(
+                kind=TenantDomain.CUSTOM, is_verified=True
+            ).order_by("-is_primary", "hostname").first()
+            or tenant.domains.filter(
+                kind=TenantDomain.DEMO, is_verified=True
+            ).order_by("-is_primary", "hostname").first()
+        )
         response = Response(
             {
                 "tenant_key": tenant.tenant_key,
@@ -344,6 +361,11 @@ class TenantAdminConfigView(APIView):
                 "enabled_modules": tenant.enabled_modules,
                 "sidebar_navigation": tenant.sidebar_navigation,
                 "dashboard_widgets": tenant.dashboard_widgets,
+                "public_site_url": (
+                    runtime_url(public_domain.hostname, local_port=3000)
+                    if public_domain
+                    else None
+                ),
             }
         )
         patch_cache_control(response, private=True, no_store=True)
@@ -463,6 +485,12 @@ class SiteBuilderView(APIView):
             self._validate_layout(changes["site_layout"])
         if "site_hero" in changes:
             self._validate_hero(changes["site_hero"])
+        if {"site_layout", "site_hero"}.intersection(changes):
+            self._validate_media_references(
+                tenant,
+                changes.get("site_layout", tenant.site_draft_layout or tenant.site_layout),
+                changes.get("site_hero", tenant.site_draft_hero or tenant.site_hero),
+            )
         if "site_theme" in changes:
             changes["site_theme"] = validate_site_theme(
                 changes["site_theme"],
@@ -493,6 +521,15 @@ class SiteBuilderView(APIView):
         pages = layout.get("pages", {})
         if not isinstance(pages, dict):
             raise ValidationError({"site_layout": "pages must be an object keyed by URL path."})
+        navigation = layout.get("navigation", {})
+        if not isinstance(navigation, dict):
+            raise ValidationError({"site_layout": "navigation must be an object."})
+        if "directory_enabled" in navigation and not isinstance(
+            navigation["directory_enabled"], bool
+        ):
+            raise ValidationError(
+                {"site_layout": "navigation directory_enabled must be true or false."}
+            )
         for path, page in pages.items():
             if not isinstance(path, str) or not path.startswith("/") or not isinstance(page, dict):
                 raise ValidationError({"site_layout": "Every page must use an absolute path and object value."})
@@ -535,6 +572,44 @@ class SiteBuilderView(APIView):
         if not isinstance(height, int) or not 320 <= height <= 900:
             raise ValidationError({"site_hero": "height must be between 320 and 900 pixels."})
 
+    @classmethod
+    def _validate_hero_for_publish(cls, hero):
+        cls._validate_hero(hero)
+        if hero.get("mode", "standard") != "custom":
+            return
+        if error := hero_source_error(hero.get("source", "")):
+            raise ValidationError({"site_hero": error})
+
+    @staticmethod
+    def _validate_media_references(tenant, *values):
+        media_ids = set().union(*(collect_media_ids(value) for value in values))
+        if not media_ids:
+            return
+        alias = register_tenant_database(tenant.tenant_key)
+        with tenant_context(tenant.tenant_key):
+            media = {
+                str(item.asset_id): item
+                for item in MediaBlock.objects.using(alias).filter(
+                    asset_id__in=media_ids,
+                    status=MediaBlock.STATUS_ACTIVE,
+                )
+            }
+        missing = sorted(media_ids - set(media))
+        if missing:
+            raise ValidationError(
+                {"media": f"Unknown media asset IDs: {', '.join(missing)}."}
+            )
+        non_images = sorted(
+            asset_id
+            for asset_id, item in media.items()
+            if not isinstance(item.metadata, dict)
+            or item.metadata.get("kind") != "image"
+        )
+        if non_images:
+            raise ValidationError(
+                {"media": f"These placements require images: {', '.join(non_images)}."}
+            )
+
     def post(self, request):
         tenant = request.tenant
         action = request.data.get("action")
@@ -546,6 +621,10 @@ class SiteBuilderView(APIView):
             return Response({"preview_url": f"http{'s' if not settings.DEBUG else ''}://{domain}{':3000' if settings.DEBUG else ''}/?preview={token}"})
         if action != "publish":
             raise ValidationError({"action": "Use preview or publish."})
+        self._validate_hero_for_publish(tenant.site_draft_hero)
+        self._validate_media_references(
+            tenant, tenant.site_draft_layout, tenant.site_draft_hero
+        )
         for suffix in ("layout", "seo", "footer", "hero", "theme"):
             setattr(tenant, f"site_{suffix}", getattr(tenant, f"site_draft_{suffix}"))
         tenant.save(using="default", update_fields=["site_layout", "site_seo", "site_footer", "site_hero", "site_theme", "updated_at"])
@@ -573,6 +652,255 @@ class SiteBuilderView(APIView):
         }
 
 
+PLACEMENT_COMPARISON_FIELDS = ("alt", "alt_text", "decorative", "media_id")
+
+
+class SiteMediaPlacementView(APIView):
+    """Manage public image choices without exposing layout JSON or hero JSX."""
+
+    permission_classes = [IsTenantViewer]
+    throttle_classes = [TenantClientThrottle, AdminMutationThrottle]
+    resource_path = "media"
+
+    @staticmethod
+    def _draft_values(tenant):
+        return (
+            copy.deepcopy(tenant.site_draft_layout or tenant.site_layout or {}),
+            copy.deepcopy(tenant.site_draft_hero or tenant.site_hero or {}),
+        )
+
+    @classmethod
+    def _payload(cls, tenant):
+        layout, hero = cls._draft_values(tenant)
+        targets = site_media_placement_targets(layout, hero)
+        live_targets = site_media_placement_targets(
+            tenant.site_layout or {}, tenant.site_hero or {}
+        )
+        media_ids = {
+            str(item["target"].get("media_id"))
+            for item in targets.values()
+            if item["target"].get("media_id")
+        }
+        alias = register_tenant_database(tenant.tenant_key)
+        with tenant_context(tenant.tenant_key):
+            assets = {
+                str(item.asset_id): public_media_dto(item)
+                for item in MediaBlock.objects.using(alias).filter(
+                    asset_id__in=media_ids,
+                    status=MediaBlock.STATUS_ACTIVE,
+                )
+            }
+
+        placements = []
+        for placement_id, item in targets.items():
+            target = item["target"]
+            media_id = str(target.get("media_id") or "")
+            live_target = live_targets.get(placement_id, {}).get("target", {})
+            inherited_alt = target.get("alt_text") or target.get("alt")
+            alt_mode = (
+                "decorative"
+                if target.get("decorative") is True
+                else "override"
+                if isinstance(inherited_alt, str) and inherited_alt
+                else "inherit"
+            )
+            published = all(
+                target.get(key) == live_target.get(key)
+                for key in PLACEMENT_COMPARISON_FIELDS
+            )
+            placements.append(
+                {
+                    "id": placement_id,
+                    "page": item["page"],
+                    "section_id": item["section_id"],
+                    "section_type": item["section_type"],
+                    "label": item["label"],
+                    "detail": item["detail"],
+                    "preset": item["preset"],
+                    "media_id": media_id,
+                    "asset": assets.get(media_id),
+                    "warnings": media_preset_warnings(
+                        assets.get(media_id), item["preset"]
+                    )
+                    if media_id
+                    else [],
+                    "alt_mode": alt_mode,
+                    "alt_text": str(inherited_alt or ""),
+                    "published": published,
+                }
+            )
+        placements.sort(
+            key=lambda item: (
+                item["page"] != "/",
+                item["page"],
+                item["label"],
+                item["detail"],
+            )
+        )
+        return {
+            "placements": placements,
+            "has_unpublished_changes": any(
+                not item["published"] for item in placements
+            ),
+            "manifest_version": tenant.site_manifest_version,
+        }
+
+    @staticmethod
+    def _validate_asset(tenant, media_id):
+        if not media_id:
+            return ""
+        try:
+            asset_id = str(uuid.UUID(str(media_id)))
+        except (TypeError, ValueError):
+            raise ValidationError(
+                {"media_id": "Choose an image from the media library."}
+            )
+        alias = register_tenant_database(tenant.tenant_key)
+        with tenant_context(tenant.tenant_key):
+            asset = (
+                MediaBlock.objects.using(alias)
+                .filter(asset_id=asset_id, status=MediaBlock.STATUS_ACTIVE)
+                .first()
+            )
+        if not asset:
+            raise ValidationError({"media_id": "That media asset is unavailable."})
+        if not isinstance(asset.metadata, dict) or asset.metadata.get("kind") != "image":
+            raise ValidationError({"media_id": "This placement requires an image."})
+        return asset_id
+
+    def get(self, request):
+        require_tenant_action(request, self.resource_path, "view")
+        return Response(self._payload(request.tenant))
+
+    def patch(self, request):
+        require_tenant_action(request, self.resource_path, "edit")
+        placement_id = str(request.data.get("placement_id") or "")
+        alt_mode = str(request.data.get("alt_mode") or "inherit")
+        alt_text = str(request.data.get("alt_text") or "").strip()
+        if alt_mode not in {"inherit", "override", "decorative"}:
+            raise ValidationError(
+                {"alt_mode": "Use inherit, override, or decorative."}
+            )
+        if alt_mode == "override" and not alt_text:
+            raise ValidationError(
+                {"alt_text": "Write the contextual alternative text."}
+            )
+
+        with transaction.atomic(using="default"):
+            tenant = (
+                TenantSite.objects.using("default")
+                .select_for_update()
+                .get(pk=request.tenant.pk)
+            )
+            layout, hero = self._draft_values(tenant)
+            placement = site_media_placement_targets(layout, hero).get(placement_id)
+            if not placement:
+                raise ValidationError(
+                    {"placement_id": "This placement changed. Refresh and try again."}
+                )
+            media_id = self._validate_asset(tenant, request.data.get("media_id"))
+            try:
+                if placement["root"] == "layout":
+                    tenant.site_draft_layout = replace_site_media_placement(
+                        layout, placement["path"], media_id, alt_mode, alt_text
+                    )
+                    fields = ["site_draft_layout", "updated_at"]
+                else:
+                    tenant.site_draft_hero = replace_site_media_placement(
+                        hero, placement["path"], media_id, alt_mode, alt_text
+                    )
+                    fields = ["site_draft_hero", "updated_at"]
+            except KeyError:
+                raise ValidationError(
+                    {"placement_id": "This placement changed. Refresh and try again."}
+                )
+            tenant.save(using="default", update_fields=fields)
+        return Response(self._payload(tenant))
+
+    def post(self, request):
+        action = request.data.get("action")
+        if action == "preview":
+            require_tenant_action(request, self.resource_path, "view")
+            tenant = request.tenant
+            token = signing.dumps(
+                {"tenant_key": tenant.tenant_key}, salt="site-preview"
+            )
+            domain = (
+                tenant.domains.filter(kind=TenantDomain.DEMO, is_verified=True)
+                .values_list("hostname", flat=True)
+                .first()
+            )
+            if not domain:
+                raise ValidationError(
+                    {"detail": "Add a verified demo domain before previewing."}
+                )
+            return Response(
+                {
+                    "preview_url": (
+                        f"http{'s' if not settings.DEBUG else ''}://{domain}"
+                        f"{':3000' if settings.DEBUG else ''}/?preview={token}"
+                    )
+                }
+            )
+        if action != "publish":
+            raise ValidationError({"action": "Use preview or publish."})
+        require_tenant_action(request, self.resource_path, "publish")
+
+        with transaction.atomic(using="default"):
+            tenant = (
+                TenantSite.objects.using("default")
+                .select_for_update()
+                .get(pk=request.tenant.pk)
+            )
+            draft_layout, draft_hero = self._draft_values(tenant)
+            live_layout = copy.deepcopy(tenant.site_layout or {})
+            live_hero = copy.deepcopy(tenant.site_hero or {})
+            for placement in site_media_placement_targets(
+                draft_layout, draft_hero
+            ).values():
+                target = placement["target"]
+                alt_mode = (
+                    "decorative"
+                    if target.get("decorative") is True
+                    else "override"
+                    if target.get("alt_text") or target.get("alt")
+                    else "inherit"
+                )
+                try:
+                    if placement["root"] == "layout":
+                        live_layout = replace_site_media_placement(
+                            live_layout,
+                            placement["path"],
+                            str(target.get("media_id") or ""),
+                            alt_mode,
+                            str(target.get("alt_text") or target.get("alt") or ""),
+                        )
+                    else:
+                        live_hero = replace_site_media_placement(
+                            live_hero,
+                            placement["path"],
+                            str(target.get("media_id") or ""),
+                            alt_mode,
+                            str(target.get("alt_text") or target.get("alt") or ""),
+                        )
+                except KeyError:
+                    raise ValidationError(
+                        {
+                            "detail": "The live site structure changed. Ask a developer to reconcile the draft before publishing media."
+                        }
+                    )
+            SiteBuilderView._validate_media_references(
+                tenant, live_layout, live_hero
+            )
+            tenant.site_layout = live_layout
+            tenant.site_hero = live_hero
+            tenant.save(
+                using="default",
+                update_fields=["site_layout", "site_hero", "updated_at"],
+            )
+        return Response(self._payload(tenant))
+
+
 class ReactRendererView(SiteBuilderView):
     """Small developer-only contract; never loads module or domain editors."""
 
@@ -593,16 +921,28 @@ class ReactRendererView(SiteBuilderView):
         if hero.get("mode") != "custom" or not hero.get("source", "").strip():
             raise ValidationError({"site_hero": "Provide custom React source."})
         tenant = request.tenant
+        self._validate_media_references(
+            tenant, tenant.site_draft_layout or tenant.site_layout, hero
+        )
         tenant.site_draft_hero = hero
         tenant.save(using="default", update_fields=["site_draft_hero", "updated_at"])
         return Response(self._payload(tenant))
 
     def post(self, request):
-        if request.data.get("action") != "publish":
-            raise ValidationError({"action": "Use publish."})
+        action = request.data.get("action")
+        if action == "preview":
+            tenant = request.tenant
+            token = signing.dumps({"tenant_key": tenant.tenant_key}, salt="site-preview")
+            domain = tenant.domains.filter(kind=TenantDomain.DEMO, is_verified=True).values_list("hostname", flat=True).first()
+            if not domain:
+                raise ValidationError({"detail": "Add a verified demo domain before previewing."})
+            return Response({"preview_url": f"http{'s' if not settings.DEBUG else ''}://{domain}{':3000' if settings.DEBUG else ''}/?preview={token}"})
+        if action != "publish":
+            raise ValidationError({"action": "Use preview or publish."})
         tenant = request.tenant
         hero = tenant.site_draft_hero
-        self._validate_hero(hero)
+        self._validate_hero_for_publish(hero)
+        self._validate_media_references(tenant, tenant.site_layout, hero)
         if hero.get("mode") != "custom" or not hero.get("source", "").strip():
             raise ValidationError({"site_hero": "Save React source before publishing."})
         # Only publish React code; leave unrelated drafts and published data alone.
@@ -1383,7 +1723,7 @@ class TenantModelViewSet(viewsets.ModelViewSet):
 
 class PageViewSet(TenantModelViewSet):
     required_module = "website_pages"
-    queryset = Page.objects.all()
+    queryset = Page.objects.select_related("featured_media")
     serializer_class = PageSerializer
     search_fields = ["title", "slug", "excerpt"]
     lookup_field = "slug"
@@ -1392,7 +1732,7 @@ class PageViewSet(TenantModelViewSet):
 
 class PostViewSet(TenantModelViewSet):
     required_module = "blog"
-    queryset = Post.objects.all()
+    queryset = Post.objects.select_related("featured_media")
     serializer_class = PostSerializer
     search_fields = ["title", "slug", "excerpt", "author_name"]
     lookup_field = "slug"
@@ -1415,8 +1755,20 @@ class MediaBlockViewSet(TenantModelViewSet):
     search_fields = ["title", "alt_text"]
     resource_path = "media"
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.request.query_params.get("archived") == "true":
+            return queryset.filter(status=MediaBlock.STATUS_ARCHIVED)
+        return queryset.filter(status=MediaBlock.STATUS_ACTIVE)
+
     def perform_destroy(self, instance):
-        stored_file = instance.file
-        super().perform_destroy(instance)
-        if stored_file:
-            stored_file.delete(save=False)
+        usage = media_usage(self.request.tenant, instance.asset_id)
+        if usage:
+            raise ValidationError(
+                {
+                    "detail": "This media asset is still used by the website.",
+                    "usage": usage,
+                }
+            )
+        instance.status = MediaBlock.STATUS_ARCHIVED
+        instance.save(update_fields=["status", "updated_at"])

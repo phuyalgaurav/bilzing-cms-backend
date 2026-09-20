@@ -7,13 +7,13 @@ from django.db.models import F
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 
-from apps.cms.models import Navigation, Page
+from apps.cms.models import MediaBlock, Navigation, Page
 
-from .context import get_current_tenant_key
 from .cache_invalidation import (
     public_hostnames,
     schedule_shared_consumer_cache_invalidation,
 )
+from .context import get_current_tenant_key
 from .models import TenantDomain, TenantSite
 
 
@@ -68,6 +68,8 @@ post_save.connect(_bump_manifest_for_public_shell_change, sender=Page)
 post_delete.connect(_bump_manifest_for_public_shell_change, sender=Page)
 post_save.connect(_bump_manifest_for_public_shell_change, sender=Navigation)
 post_delete.connect(_bump_manifest_for_public_shell_change, sender=Navigation)
+post_save.connect(_bump_manifest_for_public_shell_change, sender=MediaBlock)
+post_delete.connect(_bump_manifest_for_public_shell_change, sender=MediaBlock)
 
 
 @receiver(post_save, sender=TenantDomain)
