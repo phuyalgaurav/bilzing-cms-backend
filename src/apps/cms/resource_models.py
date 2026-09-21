@@ -338,6 +338,13 @@ class Services(ResourceTenantModel):
     duration_minutes = models.PositiveIntegerField(null=True, blank=True)
     capacity = models.PositiveIntegerField(default=1, blank=True)
     image = models.URLField(blank=True)
+    media = models.ForeignKey(
+        "cms.MediaBlock",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="services",
+    )
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
     price = models.DecimalField(max_digits=14, decimal_places=2, blank=True, null=True)
@@ -364,6 +371,13 @@ class ServiceCategories(ResourceTenantModel):
 
 class Products(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey(
+        "cms.MediaBlock",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="products",
+    )
     gallery = models.JSONField(default=list, blank=True)
     category = models.ForeignKey("cms.ProductCategories", null=True, blank=True, on_delete=models.SET_NULL, related_name="products")
     cost_price = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
@@ -699,6 +713,13 @@ class GalleryItems(ResourceTenantModel):
     )
     name = models.CharField(max_length=255)
     url = models.URLField(max_length=200, blank=True, null=True)
+    media = models.ForeignKey(
+        "cms.MediaBlock",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="gallery_items",
+    )
     alt_text = models.CharField(max_length=255, blank=True, null=True)
     description = models.TextField(blank=True, null=True)
 

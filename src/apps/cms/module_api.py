@@ -315,7 +315,39 @@ def resource_fields(module_key, resource_type):
             "id", "title", "slug", "status", "visibility", "published_at",
             "sort_order", "created_at", "updated_at",
         }
-        return _model_fields(resource_model(module_key, resource_type), excluded)
+        fields = _model_fields(resource_model(module_key, resource_type), excluded)
+        if (module_key, resource_type) in {
+            ("service_catalog", "services"),
+            ("product_catalog", "products"),
+        }:
+            return (
+                *(
+                    field
+                    for field in fields
+                    if field.key not in {"image", "media"}
+                ),
+                _field(
+                    "media_id",
+                    label="Primary image",
+                    type="media",
+                    help_text="Choose a canonical Media Library image.",
+                ),
+            )
+        if (module_key, resource_type) == ("gallery", "gallery-items"):
+            return (
+                *(
+                    field
+                    for field in fields
+                    if field.key not in {"url", "media"}
+                ),
+                _field(
+                    "media_id",
+                    label="Image",
+                    type="media",
+                    help_text="Choose a canonical Media Library image.",
+                ),
+            )
+        return fields
     path = canonical_resource_path(module_key, resource_type)
     fields = RESOURCE_FIELD_OVERRIDES.get(
         path, (_field("name", required=True), _DESCRIPTION, _STATUS)

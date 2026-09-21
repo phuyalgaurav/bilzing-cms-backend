@@ -9,6 +9,9 @@ from datetime import timedelta
 from uuid import uuid4
 from rest_framework import serializers
 
+from .media import media_rights_error, public_media_dto
+from .models import MediaBlock
+
 from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, JobPostings, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
 from .resource_models import (
     AttendanceRecords,
@@ -99,6 +102,41 @@ class ResourceSerializerMixin:
             if not validated_data.get(field_name):
                 validated_data[field_name] = f"{prefix}-{uuid4().hex[:12].upper()}"
         return super().create(validated_data)
+
+
+class PrimaryMediaResourceSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    """Canonical single-image authoring with a read-only legacy URL."""
+
+    media_id = serializers.SlugRelatedField(
+        source="media",
+        slug_field="asset_id",
+        queryset=MediaBlock.objects.filter(status=MediaBlock.STATUS_ACTIVE),
+        allow_null=True,
+        required=False,
+    )
+    media = serializers.SerializerMethodField()
+
+    def get_media(self, instance):
+        media = instance.media
+        request = self.context.get("request")
+        if media and request is not None and not request.user.is_authenticated and media_rights_error(media):
+            return None
+        return public_media_dto(media) if media else None
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        media = attrs["media"] if "media" in attrs else getattr(self.instance, "media", None)
+        if media and (
+            not isinstance(media.metadata, dict)
+            or media.metadata.get("kind") != "image"
+        ):
+            raise serializers.ValidationError({"media_id": "Choose an image asset."})
+        if "media" in attrs:
+            attrs["image"] = ""
+        status = attrs.get("status", getattr(self.instance, "status", "draft"))
+        if media and status == "published" and (error := media_rights_error(media)):
+            raise serializers.ValidationError({"media_id": error})
+        return attrs
 
 class BusinessProfileSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -231,11 +269,11 @@ class JobPostingsSerializer(ResourceSerializerMixin, serializers.ModelSerializer
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
 
-class ServicesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+class ServicesSerializer(PrimaryMediaResourceSerializer):
     class Meta:
         model = Services
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = ("id", "image", "created_at", "updated_at")
 
 class ServiceCategoriesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -243,11 +281,11 @@ class ServiceCategoriesSerializer(ResourceSerializerMixin, serializers.ModelSeri
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
 
-class ProductsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+class ProductsSerializer(PrimaryMediaResourceSerializer):
     class Meta:
         model = Products
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = ("id", "image", "created_at", "updated_at")
 
 class ProductCategoriesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -358,10 +396,41 @@ class AlbumsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
         read_only_fields = ("id", "created_at", "updated_at")
 
 class GalleryItemsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    media_id = serializers.SlugRelatedField(
+        source="media",
+        slug_field="asset_id",
+        queryset=MediaBlock.objects.filter(status=MediaBlock.STATUS_ACTIVE),
+        allow_null=True,
+        required=False,
+    )
+    media = serializers.SerializerMethodField()
+
+    def get_media(self, instance):
+        media = instance.media
+        request = self.context.get("request")
+        if media and request is not None and not request.user.is_authenticated and media_rights_error(media):
+            return None
+        return public_media_dto(media) if media else None
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        media = attrs["media"] if "media" in attrs else getattr(self.instance, "media", None)
+        if media and (
+            not isinstance(media.metadata, dict)
+            or media.metadata.get("kind") != "image"
+        ):
+            raise serializers.ValidationError({"media_id": "Gallery media must be an image."})
+        if "media" in attrs:
+            attrs["url"] = None
+        status = attrs.get("status", getattr(self.instance, "status", "draft"))
+        if media and status == "published" and (error := media_rights_error(media)):
+            raise serializers.ValidationError({"media_id": error})
+        return attrs
+
     class Meta:
         model = GalleryItems
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = ("id", "url", "created_at", "updated_at")
 
 class ProjectsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:

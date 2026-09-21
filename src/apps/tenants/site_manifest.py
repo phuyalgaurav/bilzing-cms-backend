@@ -1,6 +1,8 @@
 """Safe public manifest for the shared consumer frontend."""
 
 from django.core.cache import cache
+from django.db.models import Q
+from django.utils import timezone
 
 from apps.cms.media import MEDIA_PRESETS, collect_media_ids, public_media_dto
 from apps.cms.models import MediaBlock, Navigation, Page
@@ -138,6 +140,14 @@ def build_site_manifest(tenant, preview=False):
             for item in MediaBlock.objects.using(alias).filter(
                 asset_id__in=referenced_media_ids,
                 status=MediaBlock.STATUS_ACTIVE,
+            ).exclude(
+                rights_status__in=(
+                    MediaBlock.RIGHTS_RESTRICTED,
+                    MediaBlock.RIGHTS_EXPIRED,
+                )
+            ).filter(
+                Q(rights_expires_at__isnull=True)
+                | Q(rights_expires_at__gte=timezone.localdate())
             )
         }
     navigation = _navigation_with_feature_pages(navigation, features, layout)

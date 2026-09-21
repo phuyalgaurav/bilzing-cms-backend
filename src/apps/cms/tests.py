@@ -32,6 +32,7 @@ from apps.tenants.tasks import provision_tenant_task
 from apps.users.models import CustomUser
 
 from .hero_validation import hero_source_error
+from .media import media_usage, public_media_dto
 from .models import (
     CmsRecordActivity,
     CmsRecordNote,
@@ -50,6 +51,11 @@ from .module_api import (
     resource_fields,
 )
 from .resource_models import RESOURCE_MODELS, resource_model
+from .resource_serializers import (
+    GalleryItemsSerializer,
+    ProductsSerializer,
+    ServicesSerializer,
+)
 from .serializers import MediaBlockSerializer
 
 register_tenant_database("test-tenant")
@@ -131,7 +137,8 @@ class TenantAwareAdminTests(SimpleTestCase):
     def test_visual_resources_and_business_choices_are_exposed_in_contracts(self):
         visual_resources = {
             ("settings", "business-profile"): {"logo", "cover_image"},
-            ("product_catalog", "products"): {"image", "gallery"},
+            ("service_catalog", "services"): {"media_id"},
+            ("product_catalog", "products"): {"media_id", "gallery"},
             ("offers", "offers"): {"image"},
             ("events", "events"): {"image"},
             ("room_management", "rooms"): {"image"},
@@ -155,7 +162,8 @@ class TenantAwareAdminTests(SimpleTestCase):
         gallery_fields = {
             field.key: field for field in resource_fields("gallery", "gallery-items")
         }
-        self.assertEqual(gallery_fields["url"].type, "media")
+        self.assertNotIn("url", gallery_fields)
+        self.assertEqual(gallery_fields["media_id"].type, "media")
 
         redirect_fields = {
             field.key: field for field in resource_fields("seo_management", "redirects")
@@ -1872,6 +1880,40 @@ class TenantIsolationAPITests(TransactionTestCase):
             str(public_response.data[0]["featured_media_id"]), str(image.asset_id)
         )
 
+        with tenant_context(self.tenant_key):
+            image.rights_status = MediaBlock.RIGHTS_RESTRICTED
+            image.save(update_fields=["rights_status", "updated_at"])
+        restricted = self.client.patch(
+            "/api/v1/posts/design-lab-opens/",
+            {"title": "Design lab opens today"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(restricted.status_code, 400)
+        self.assertIn("rights-restricted", str(restricted.data))
+        restricted_public = self.client.get(
+            "/api/v1/posts/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertIsNone(restricted_public.data[0]["featured_media"])
+        with tenant_context(self.tenant_key):
+            image.rights_status = MediaBlock.RIGHTS_CLEARED
+            image.credit = "Everest Valley School archive"
+            image.copyright_owner = "Everest Valley School"
+            image.rights_notes = "Internal consent reference 2026-17"
+            image.save(
+                update_fields=[
+                    "rights_status",
+                    "credit",
+                    "copyright_owner",
+                    "rights_notes",
+                    "updated_at",
+                ]
+            )
+        dto = public_media_dto(image)
+        self.assertEqual(dto["rights_status"], "cleared")
+        self.assertEqual(dto["credit"], "Everest Valley School archive")
+        self.assertNotIn("rights_notes", dto)
+
         from .views import MediaBlockViewSet
 
         view = MediaBlockViewSet()
@@ -1901,6 +1943,100 @@ class TenantIsolationAPITests(TransactionTestCase):
             view.perform_destroy(image)
             image.refresh_from_db()
         self.assertEqual(image.status, MediaBlock.STATUS_ARCHIVED)
+        restored = self.client.post(
+            f"/api/v1/media/{image.pk}/restore/", {}, format="json", **headers
+        )
+        self.assertEqual(restored.status_code, 200, restored.data)
+        self.assertEqual(restored.data["status"], MediaBlock.STATUS_ACTIVE)
+        with tenant_context(self.tenant_key):
+            image.refresh_from_db()
+        self.assertEqual(image.status, MediaBlock.STATUS_ACTIVE)
+
+    def test_gallery_items_author_canonical_media_instead_of_urls(self):
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (120, 80), color="#315f74").save(image_bytes, "WEBP")
+        with tenant_context(self.tenant_key):
+            media_serializer = MediaBlockSerializer(
+                data={
+                    "title": "Robotics exhibition",
+                    "alt_text": "Students presenting robots at the exhibition",
+                    "file": SimpleUploadedFile(
+                        "robotics.webp",
+                        image_bytes.getvalue(),
+                        content_type="image/webp",
+                    ),
+                    "rights_status": MediaBlock.RIGHTS_CLEARED,
+                }
+            )
+            self.assertTrue(media_serializer.is_valid(), media_serializer.errors)
+            media = media_serializer.save()
+            serializer = GalleryItemsSerializer(
+                data={
+                    "title": "Robotics exhibition",
+                    "slug": "robotics-exhibition",
+                    "name": "Robotics exhibition",
+                    "status": "published",
+                    "media_type": "image",
+                    "media_id": str(media.asset_id),
+                    "url": "https://untrusted.example/ignored.webp",
+                    "alt_text": "Robotics exhibition",
+                }
+            )
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            item = serializer.save()
+            payload = GalleryItemsSerializer(item).data
+
+        self.assertEqual(item.url, None)
+        self.assertEqual(str(payload["media_id"]), str(media.asset_id))
+        self.assertEqual(payload["media"]["kind"], "image")
+        self.assertNotIn("rights_notes", payload["media"])
+        self.assertIn(
+            "/gallery — Robotics exhibition",
+            media_usage(self.tenant, media.asset_id),
+        )
+
+    def test_services_and_products_author_canonical_primary_media(self):
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (120, 80), color="#28475d").save(image_bytes, "WEBP")
+        with tenant_context(self.tenant_key):
+            media_serializer = MediaBlockSerializer(
+                data={
+                    "title": "Primary catalogue image",
+                    "alt_text": "A tenant-owned catalogue image",
+                    "file": SimpleUploadedFile(
+                        "catalogue.webp",
+                        image_bytes.getvalue(),
+                        content_type="image/webp",
+                    ),
+                    "rights_status": MediaBlock.RIGHTS_CLEARED,
+                }
+            )
+            self.assertTrue(media_serializer.is_valid(), media_serializer.errors)
+            media = media_serializer.save()
+            for serializer_class, slug, name in (
+                (ServicesSerializer, "consultation", "Consultation"),
+                (ProductsSerializer, "training-kit", "Training kit"),
+            ):
+                serializer = serializer_class(
+                    data={
+                        "title": name,
+                        "slug": slug,
+                        "name": name,
+                        "status": "published",
+                        "media_id": str(media.asset_id),
+                        "image": "https://untrusted.example/ignored.webp",
+                    }
+                )
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+                instance = serializer.save()
+                payload = serializer_class(instance).data
+                self.assertEqual(instance.image, "")
+                self.assertEqual(str(payload["media_id"]), str(media.asset_id))
+                self.assertEqual(payload["media"]["kind"], "image")
+
+        usage = media_usage(self.tenant, media.asset_id)
+        self.assertIn("Service: Consultation", usage)
+        self.assertIn("Product: Training kit", usage)
 
     def test_admin_frontend_reads_runtime_tenant_branding(self):
         response = self.client.get(
@@ -2328,6 +2464,7 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(metadata["width"], 48)
         self.assertEqual(metadata["height"], 32)
         self.assertEqual(metadata["size"], len(payload))
+        self.assertEqual(metadata["dominant_color"], "#1d4ed8")
         self.assertEqual(
             metadata["checksum_sha256"], hashlib.sha256(payload).hexdigest()
         )
@@ -2536,6 +2673,9 @@ class TenantIsolationAPITests(TransactionTestCase):
                 "media_id": second_id,
                 "alt_mode": "override",
                 "alt_text": "Students entering the second campus building",
+                "caption": "Arrival at the upper campus",
+                "preset": "card",
+                "focal_point": {"x": 0.25, "y": 0.7},
             },
             format="json",
             **headers,
@@ -2547,7 +2687,9 @@ class TenantIsolationAPITests(TransactionTestCase):
         draft_section = self.tenant.site_draft_layout["pages"]["/"]["sections"][0]
         self.assertEqual(live_section["props"]["media_id"], first_id)
         self.assertEqual(draft_section["props"]["media_id"], second_id)
-        self.assertEqual(draft_section["props"]["preset"], "editorial_wide")
+        self.assertEqual(draft_section["props"]["preset"], "card")
+        self.assertEqual(draft_section["props"]["caption"], "Arrival at the upper campus")
+        self.assertEqual(draft_section["props"]["focal_point"], {"x": 0.25, "y": 0.7})
         self.assertEqual(
             draft_section["props"]["alt_text"],
             "Students entering the second campus building",
@@ -2561,14 +2703,26 @@ class TenantIsolationAPITests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertIn("preview=", response.data["preview_url"])
+        from apps.tenants.site_manifest import build_site_manifest
+
+        version_before_publish = self.tenant.site_manifest_version
+        cached_before_publish = build_site_manifest(self.tenant)
+        self.assertIn(first_id, cached_before_publish["media"])
+        self.assertNotIn(second_id, cached_before_publish["media"])
         response = self.client.post(
             endpoint, {"action": "publish"}, format="json", **headers
         )
         self.assertEqual(response.status_code, 200, response.data)
         self.assertFalse(response.data["has_unpublished_changes"])
         self.tenant.refresh_from_db()
+        self.assertGreater(self.tenant.site_manifest_version, version_before_publish)
+        manifest_after_publish = build_site_manifest(self.tenant)
+        self.assertIn(second_id, manifest_after_publish["media"])
         live_section = self.tenant.site_layout["pages"]["/"]["sections"][0]
         self.assertEqual(live_section["props"]["media_id"], second_id)
+        self.assertEqual(live_section["props"]["preset"], "card")
+        self.assertEqual(live_section["props"]["caption"], "Arrival at the upper campus")
+        self.assertEqual(live_section["props"]["focal_point"], {"x": 0.25, "y": 0.7})
         self.assertEqual(live_section["body"], "This copy must not be editable here.")
         self.assertEqual(self.tenant.site_hero["source"], "render(<Hero />);")
 

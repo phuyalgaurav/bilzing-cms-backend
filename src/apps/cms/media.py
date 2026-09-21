@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 from django.conf import settings
+from django.utils import timezone
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
@@ -15,6 +16,7 @@ TECHNICAL_METADATA_FIELDS = frozenset(
     {
         "checksum_sha256",
         "content_type",
+        "dominant_color",
         "height",
         "kind",
         "original_name",
@@ -26,7 +28,9 @@ TECHNICAL_METADATA_FIELDS = frozenset(
 LEGACY_IMAGE_KEYS = frozenset(
     {"cover_image", "image", "image_url", "photo", "src", "thumbnail"}
 )
-PLACEMENT_FIELDS = frozenset({"alt", "alt_text", "decorative", "media_id"})
+PLACEMENT_FIELDS = frozenset(
+    {"alt", "alt_text", "caption", "decorative", "focal_point", "media_id", "preset"}
+)
 
 MEDIA_PRESETS = {
     "hero": {
@@ -142,6 +146,24 @@ def media_preset_warnings(asset, preset):
     return warnings
 
 
+def media_rights_error(asset):
+    """Return a safe publishing error for restricted or expired media."""
+    status = getattr(asset, "rights_status", "unknown")
+    expires_at = getattr(asset, "rights_expires_at", None)
+    if status == "restricted":
+        return "Publishing is blocked because this asset is rights-restricted."
+    if status == "expired" or (expires_at and expires_at < timezone.localdate()):
+        return "Publishing is blocked because this asset's permission has expired."
+    return ""
+
+
+def media_rights_warnings(asset):
+    status = asset.get("rights_status", "unknown") if isinstance(asset, dict) else getattr(asset, "rights_status", "unknown")
+    if status == "unknown":
+        return ["Rights are not documented for this asset; confirm permission before publishing."]
+    return []
+
+
 def inspect_media_file(uploaded_file):
     """Inspect bytes server-side and leave the file ready for storage."""
     checksum = hashlib.sha256()
@@ -163,11 +185,16 @@ def inspect_media_file(uploaded_file):
             width, height = image.size
             image_format = image.format
             image.verify()
+        uploaded_file.seek(0)
+        with Image.open(uploaded_file) as image:
+            sample = image.convert("RGB").resize((1, 1), Image.Resampling.BOX)
+            red, green, blue = sample.getpixel((0, 0))
         metadata.update(
             {
                 "content_type": Image.MIME.get(
                     image_format, reported_type or "application/octet-stream"
                 ),
+                "dominant_color": f"#{red:02x}{green:02x}{blue:02x}",
                 "height": height,
                 "kind": "image",
                 "width": width,
@@ -338,7 +365,17 @@ def site_media_placement_targets(layout, hero):
     return output
 
 
-def replace_site_media_placement(document, path, media_id, alt_mode, alt_text):
+def replace_site_media_placement(
+    document,
+    path,
+    media_id,
+    alt_mode,
+    alt_text,
+    *,
+    preset="",
+    caption="",
+    focal_point=None,
+):
     """Copy a composition document and update only one approved media target."""
     updated = deepcopy(document) if isinstance(document, dict) else {}
     target = updated
@@ -362,6 +399,15 @@ def replace_site_media_placement(document, path, media_id, alt_mode, alt_text):
         target.pop(key, None)
     if media_id:
         target["media_id"] = media_id
+    if preset:
+        target["preset"] = preset
+    if caption:
+        target["caption"] = caption
+    if focal_point:
+        target["focal_point"] = {
+            "x": float(focal_point["x"]),
+            "y": float(focal_point["y"]),
+        }
     if alt_mode == "override":
         target["alt_text"] = alt_text
     elif alt_mode == "decorative":
@@ -389,6 +435,7 @@ def media_usage(tenant, asset_id):
         from apps.tenants.databases import register_tenant_database
 
         from .models import Page, Post
+        from .resource_models import GalleryItems, Products, Services
 
         alias = register_tenant_database(tenant.tenant_key)
         with tenant_context(tenant.tenant_key):
@@ -403,6 +450,22 @@ def media_usage(tenant, asset_id):
                 matches[f"post:{post.pk}"] = (
                     f"/news/{post.slug} — Post featured image"
                 )
+            for item in GalleryItems.objects.using(alias).filter(
+                media__asset_id=asset_id
+            ):
+                matches[f"gallery-item:{item.pk}"] = (
+                    f"/gallery — {item.title or item.name or item.slug}"
+                )
+            for model, label in (
+                (Services, "Service"),
+                (Products, "Product"),
+            ):
+                for item in model.objects.using(alias).filter(
+                    media__asset_id=asset_id
+                ):
+                    matches[f"{label.lower()}:{item.pk}"] = (
+                        f"{label}: {item.title or item.name}"
+                    )
     return sorted(matches.values())
 
 
@@ -420,6 +483,13 @@ def public_media_dto(media):
         "height": metadata.get("height"),
         "bytes": metadata.get("size"),
         "checksum_sha256": metadata.get("checksum_sha256", ""),
+        "dominant_color": metadata.get("dominant_color", ""),
+        "credit": media.credit,
+        "copyright_owner": media.copyright_owner,
+        "rights_status": media.rights_status,
+        "rights_expires_at": (
+            media.rights_expires_at.isoformat() if media.rights_expires_at else None
+        ),
         "title": media.title,
         "alt": media.alt_text,
     }

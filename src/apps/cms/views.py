@@ -15,6 +15,7 @@ from django.utils import timezone
 from django.utils.cache import patch_cache_control, patch_vary_headers
 from django.utils.text import slugify
 from rest_framework import filters, pagination, status, viewsets
+from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -43,8 +44,11 @@ from .analytics import analytics_summary
 from .audit import delete_record_context, move_record_context, record_activity
 from .hero_validation import hero_source_error
 from .media import (
+    MEDIA_PRESETS,
     collect_media_ids,
     media_preset_warnings,
+    media_rights_error,
+    media_rights_warnings,
     media_usage,
     public_media_dto,
     replace_site_media_placement,
@@ -609,6 +613,20 @@ class SiteBuilderView(APIView):
             raise ValidationError(
                 {"media": f"These placements require images: {', '.join(non_images)}."}
             )
+        rights_errors = {
+            asset_id: error
+            for asset_id, item in media.items()
+            if (error := media_rights_error(item))
+        }
+        if rights_errors:
+            raise ValidationError(
+                {
+                    "media": "; ".join(
+                        f"{asset_id}: {error}"
+                        for asset_id, error in sorted(rights_errors.items())
+                    )
+                }
+            )
 
     def post(self, request):
         tenant = request.tenant
@@ -652,7 +670,15 @@ class SiteBuilderView(APIView):
         }
 
 
-PLACEMENT_COMPARISON_FIELDS = ("alt", "alt_text", "decorative", "media_id")
+PLACEMENT_COMPARISON_FIELDS = (
+    "alt",
+    "alt_text",
+    "caption",
+    "decorative",
+    "focal_point",
+    "media_id",
+    "preset",
+)
 
 
 class SiteMediaPlacementView(APIView):
@@ -695,7 +721,8 @@ class SiteMediaPlacementView(APIView):
         for placement_id, item in targets.items():
             target = item["target"]
             media_id = str(target.get("media_id") or "")
-            live_target = live_targets.get(placement_id, {}).get("target", {})
+            live_item = live_targets.get(placement_id, {})
+            live_target = live_item.get("target", {})
             inherited_alt = target.get("alt_text") or target.get("alt")
             alt_mode = (
                 "decorative"
@@ -704,8 +731,22 @@ class SiteMediaPlacementView(APIView):
                 if isinstance(inherited_alt, str) and inherited_alt
                 else "inherit"
             )
+            def comparison_value(value, key, default_preset):
+                if key == "preset":
+                    return value.get(key) or default_preset
+                if key == "focal_point":
+                    return value.get(key) or {"x": 0.5, "y": 0.5}
+                if key == "caption":
+                    return value.get(key) or ""
+                return value.get(key)
+
             published = all(
-                target.get(key) == live_target.get(key)
+                comparison_value(target, key, item["preset"]["key"])
+                == comparison_value(
+                    live_target,
+                    key,
+                    live_item.get("preset", {}).get("key", item["preset"]["key"]),
+                )
                 for key in PLACEMENT_COMPARISON_FIELDS
             )
             placements.append(
@@ -719,13 +760,16 @@ class SiteMediaPlacementView(APIView):
                     "preset": item["preset"],
                     "media_id": media_id,
                     "asset": assets.get(media_id),
-                    "warnings": media_preset_warnings(
-                        assets.get(media_id), item["preset"]
+                    "warnings": (
+                        media_preset_warnings(assets.get(media_id), item["preset"])
+                        + media_rights_warnings(assets.get(media_id))
                     )
                     if media_id
                     else [],
                     "alt_mode": alt_mode,
                     "alt_text": str(inherited_alt or ""),
+                    "caption": str(target.get("caption") or ""),
+                    "focal_point": target.get("focal_point") or {"x": 0.5, "y": 0.5},
                     "published": published,
                 }
             )
@@ -739,6 +783,7 @@ class SiteMediaPlacementView(APIView):
         )
         return {
             "placements": placements,
+            "presets": list(MEDIA_PRESETS.values()),
             "has_unpublished_changes": any(
                 not item["published"] for item in placements
             ),
@@ -777,6 +822,9 @@ class SiteMediaPlacementView(APIView):
         placement_id = str(request.data.get("placement_id") or "")
         alt_mode = str(request.data.get("alt_mode") or "inherit")
         alt_text = str(request.data.get("alt_text") or "").strip()
+        caption = str(request.data.get("caption") or "").strip()
+        preset = str(request.data.get("preset") or "").strip()
+        focal_point = request.data.get("focal_point") or {"x": 0.5, "y": 0.5}
         if alt_mode not in {"inherit", "override", "decorative"}:
             raise ValidationError(
                 {"alt_mode": "Use inherit, override, or decorative."}
@@ -785,6 +833,21 @@ class SiteMediaPlacementView(APIView):
             raise ValidationError(
                 {"alt_text": "Write the contextual alternative text."}
             )
+        if preset and preset not in MEDIA_PRESETS:
+            raise ValidationError({"preset": "Choose a supported image role."})
+        if len(caption) > 300:
+            raise ValidationError({"caption": "Keep the caption under 300 characters."})
+        if not isinstance(focal_point, dict):
+            raise ValidationError({"focal_point": "Choose a focal point for this image."})
+        try:
+            focal_point = {
+                "x": float(focal_point.get("x")),
+                "y": float(focal_point.get("y")),
+            }
+        except (TypeError, ValueError):
+            raise ValidationError({"focal_point": "Focal coordinates must be numbers."})
+        if not all(0 <= focal_point[key] <= 1 for key in ("x", "y")):
+            raise ValidationError({"focal_point": "Focal coordinates must be between 0 and 1."})
 
         with transaction.atomic(using="default"):
             tenant = (
@@ -798,16 +861,31 @@ class SiteMediaPlacementView(APIView):
                 raise ValidationError(
                     {"placement_id": "This placement changed. Refresh and try again."}
                 )
+            preset = preset or placement["preset"]["key"]
             media_id = self._validate_asset(tenant, request.data.get("media_id"))
             try:
                 if placement["root"] == "layout":
                     tenant.site_draft_layout = replace_site_media_placement(
-                        layout, placement["path"], media_id, alt_mode, alt_text
+                        layout,
+                        placement["path"],
+                        media_id,
+                        alt_mode,
+                        alt_text,
+                        preset=preset,
+                        caption=caption,
+                        focal_point=focal_point,
                     )
                     fields = ["site_draft_layout", "updated_at"]
                 else:
                     tenant.site_draft_hero = replace_site_media_placement(
-                        hero, placement["path"], media_id, alt_mode, alt_text
+                        hero,
+                        placement["path"],
+                        media_id,
+                        alt_mode,
+                        alt_text,
+                        preset=preset,
+                        caption=caption,
+                        focal_point=focal_point,
                     )
                     fields = ["site_draft_hero", "updated_at"]
             except KeyError:
@@ -874,6 +952,9 @@ class SiteMediaPlacementView(APIView):
                             str(target.get("media_id") or ""),
                             alt_mode,
                             str(target.get("alt_text") or target.get("alt") or ""),
+                            preset=str(target.get("preset") or placement["preset"]["key"]),
+                            caption=str(target.get("caption") or ""),
+                            focal_point=target.get("focal_point") or {"x": 0.5, "y": 0.5},
                         )
                     else:
                         live_hero = replace_site_media_placement(
@@ -882,6 +963,9 @@ class SiteMediaPlacementView(APIView):
                             str(target.get("media_id") or ""),
                             alt_mode,
                             str(target.get("alt_text") or target.get("alt") or ""),
+                            preset=str(target.get("preset") or placement["preset"]["key"]),
+                            caption=str(target.get("caption") or ""),
+                            focal_point=target.get("focal_point") or {"x": 0.5, "y": 0.5},
                         )
                 except KeyError:
                     raise ValidationError(
@@ -1757,9 +1841,17 @@ class MediaBlockViewSet(TenantModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        if self.request.query_params.get("archived") == "true":
+        if self.request.query_params.get("archived") == "true" or getattr(self, "action", "") == "restore":
             return queryset.filter(status=MediaBlock.STATUS_ARCHIVED)
         return queryset.filter(status=MediaBlock.STATUS_ACTIVE)
+
+    @action(detail=True, methods=["post"])
+    def restore(self, request, *args, **kwargs):
+        instance = self.get_object()
+        instance.status = MediaBlock.STATUS_ACTIVE
+        instance.save(update_fields=["status", "updated_at"])
+        record_activity(request, self.resource_path, instance, "restored")
+        return Response(self.get_serializer(instance).data)
 
     def perform_destroy(self, instance):
         usage = media_usage(self.request.tenant, instance.asset_id)

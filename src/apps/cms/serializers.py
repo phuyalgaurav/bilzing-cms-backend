@@ -27,6 +27,7 @@ from .media import (
     TECHNICAL_METADATA_FIELDS,
     inspect_media_file,
     media_usage,
+    media_rights_error,
     public_media_dto,
 )
 from .models import (
@@ -166,11 +167,18 @@ class FeaturedMediaSerializer(serializers.ModelSerializer):
 
     def get_featured_media(self, instance):
         media = instance.featured_media
+        request = self.context.get("request")
+        if media and request is not None and not request.user.is_authenticated and media_rights_error(media):
+            return None
         return public_media_dto(media) if media else None
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
-        media = attrs.get("featured_media")
+        media = (
+            attrs["featured_media"]
+            if "featured_media" in attrs
+            else getattr(self.instance, "featured_media", None)
+        )
         if media and (
             not isinstance(media.metadata, dict)
             or media.metadata.get("kind") != "image"
@@ -178,6 +186,9 @@ class FeaturedMediaSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"featured_media_id": "Featured media must be an image."}
             )
+        status = attrs.get("status", getattr(self.instance, "status", "draft"))
+        if media and status == "published" and (error := media_rights_error(media)):
+            raise serializers.ValidationError({"featured_media_id": error})
         return attrs
 
 

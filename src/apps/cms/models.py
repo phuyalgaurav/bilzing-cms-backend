@@ -117,11 +117,29 @@ class MediaBlock(TenantModel):
     STATUS_ACTIVE = "active"
     STATUS_ARCHIVED = "archived"
     STATUS_CHOICES = ((STATUS_ACTIVE, "Active"), (STATUS_ARCHIVED, "Archived"))
+    RIGHTS_UNKNOWN = "unknown"
+    RIGHTS_CLEARED = "cleared"
+    RIGHTS_RESTRICTED = "restricted"
+    RIGHTS_EXPIRED = "expired"
+    RIGHTS_STATUS_CHOICES = (
+        (RIGHTS_UNKNOWN, "Unknown"),
+        (RIGHTS_CLEARED, "Cleared"),
+        (RIGHTS_RESTRICTED, "Restricted"),
+        (RIGHTS_EXPIRED, "Expired"),
+    )
 
     asset_id = models.UUIDField(default=uuid.uuid4, editable=False, unique=True)
     title = models.CharField(max_length=255, blank=True)
     file = models.FileField(upload_to="media/%Y/%m/")
     alt_text = models.CharField(max_length=255, blank=True)
+    source_url = models.URLField(blank=True)
+    credit = models.CharField(max_length=255, blank=True)
+    copyright_owner = models.CharField(max_length=255, blank=True)
+    rights_status = models.CharField(
+        max_length=16, choices=RIGHTS_STATUS_CHOICES, default=RIGHTS_UNKNOWN
+    )
+    rights_expires_at = models.DateField(null=True, blank=True)
+    rights_notes = models.TextField(blank=True)
     status = models.CharField(
         max_length=16, choices=STATUS_CHOICES, default=STATUS_ACTIVE
     )
