@@ -565,7 +565,10 @@ class ModuleConfigurationTests(TestCase):
         self.assertTrue(owner.check_password("A9!River-Cobalt-Quartz-726"))
         self.assertFalse(owner.is_staff)
         self.assertEqual(tenant.tenant_key, "credential-tenant")
-        self.assertEqual(tenant.domain, f"credential-tenant.demo.{settings.CMS_BASE_DOMAIN}")
+        self.assertEqual(
+            tenant.domain,
+            f"credential-tenant.demo.{settings.SHARED_FRONTEND_BASE_DOMAIN}",
+        )
         provision.assert_called_once_with(tenant.pk)
         self.assertEqual(len(mail.outbox), 0)
 
