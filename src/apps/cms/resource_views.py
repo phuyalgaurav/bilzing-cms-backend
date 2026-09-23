@@ -5,14 +5,25 @@ from uuid import uuid4
 from rest_framework import filters, mixins, pagination, viewsets
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny
+from django.core.exceptions import FieldDoesNotExist
 from django.db import models
 from django.utils import timezone
 from django.utils.cache import patch_cache_control, patch_vary_headers
 from apps.tenants.capabilities import public_request_allowed
 
 from .audit import delete_record_context, move_record_context, record_activity
-from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, JobPostings, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
-from .resource_serializers import (BusinessProfileSerializer, SocialLinksSerializer, FormsSerializer, InquiriesSerializer, SeoSettingsSerializer, RedirectsSerializer, SchemaSerializer, AnalyticsEventsSerializer, ReportsSerializer, TemplatesSerializer, NotificationSubscriptionsSerializer, AuthorsSerializer, CategoriesSerializer, TeamMembersSerializer, DepartmentsSerializer, JobPostingsSerializer, ServicesSerializer, ServiceCategoriesSerializer, ProductsSerializer, ProductCategoriesSerializer, VariantsSerializer, StockItemsSerializer, SuppliersSerializer, WarehousesSerializer, OrdersSerializer, PaymentMethodsSerializer, PaymentRequestsSerializer, DeliveryZonesSerializer, DeliveriesSerializer, AvailabilitySerializer, AppointmentsSerializer, CustomersSerializer, ReviewsSerializer, OffersSerializer, MembershipPlansSerializer, MembershipsSerializer, DocumentsSerializer, AlbumsSerializer, GalleryItemsSerializer, ProjectsSerializer, LocationsSerializer, LeadsSerializer, PipelinesSerializer, QuoteRequestsSerializer, QuotationsSerializer, InvoicesSerializer, SubscriptionPlansSerializer, RecurringSubscriptionsSerializer, EventsSerializer, RegistrationsSerializer, FaqsSerializer, FaqCategoriesSerializer, PatientsSerializer, TreatmentsSerializer, RoomsSerializer, RoomTypesSerializer, ProgramsSerializer, ApplicationsSerializer, StudentsSerializer, ClassesSerializer, CasesSerializer, MenuSectionsSerializer, MenuItemsSerializer, PropertiesSerializer, PropertyInquiriesSerializer)
+from .models import MediaBlock, Post
+from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, JobPostings, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, SchoolNotices, SchoolPublications, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
+from .serializers import PostSerializer
+from .resource_serializers import (BusinessProfileSerializer, SocialLinksSerializer, FormsSerializer, InquiriesSerializer, SeoSettingsSerializer, RedirectsSerializer, SchemaSerializer, AnalyticsEventsSerializer, ReportsSerializer, TemplatesSerializer, NotificationSubscriptionsSerializer, AuthorsSerializer, CategoriesSerializer, TeamMembersSerializer, DepartmentsSerializer, JobPostingsSerializer, ServicesSerializer, ServiceCategoriesSerializer, ProductsSerializer, ProductCategoriesSerializer, VariantsSerializer, StockItemsSerializer, SuppliersSerializer, WarehousesSerializer, OrdersSerializer, PaymentMethodsSerializer, PaymentRequestsSerializer, DeliveryZonesSerializer, DeliveriesSerializer, AvailabilitySerializer, AppointmentsSerializer, CustomersSerializer, ReviewsSerializer, OffersSerializer, MembershipPlansSerializer, MembershipsSerializer, DocumentsSerializer, SchoolNoticesSerializer, SchoolPublicationsSerializer, AlbumsSerializer, GalleryItemsSerializer, ProjectsSerializer, LocationsSerializer, LeadsSerializer, PipelinesSerializer, QuoteRequestsSerializer, QuotationsSerializer, InvoicesSerializer, SubscriptionPlansSerializer, RecurringSubscriptionsSerializer, EventsSerializer, RegistrationsSerializer, FaqsSerializer, FaqCategoriesSerializer, PatientsSerializer, TreatmentsSerializer, RoomsSerializer, RoomTypesSerializer, ProgramsSerializer, ApplicationsSerializer, StudentsSerializer, ClassesSerializer, CasesSerializer, MenuSectionsSerializer, MenuItemsSerializer, PropertiesSerializer, PropertyInquiriesSerializer)
+from .resource_serializers import (
+    PublicProgramsSerializer,
+    PublicSchoolNoticesSerializer,
+    PublicSchoolPublicationsSerializer,
+    PublicServicesSerializer,
+    PublicTeamMembersSerializer,
+)
+from .media import media_public_approval_error, media_rights_error
 from .permissions import (
     HasResourceAction,
     TenantAdminAPIContentPermission,
@@ -22,6 +33,7 @@ from .module_api import (
     MODULE_APIS,
     PUBLIC_CREATE_FIELDS,
     PUBLIC_READ_HIDDEN_FIELDS,
+    RESOURCE_WORKFLOWS,
     canonical_resource_path,
 )
 from .throttling import AdminMutationThrottle, PublicReadThrottle, PublicWriteThrottle, TenantClientThrottle
@@ -131,6 +143,20 @@ class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
     lookup_field = "slug"
 
     def create(self, request, *args, **kwargs):
+        preview_token = request.headers.get("X-Site-Preview", "")
+        request.site_preview = False
+        if preview_token:
+            from django.core import signing
+
+            try:
+                preview_data = signing.loads(
+                    preview_token, salt="site-preview", max_age=3600
+                )
+            except signing.BadSignature as exc:
+                raise ValidationError({"preview": "This preview link is invalid or expired."}) from exc
+            if preview_data.get("tenant_key") != request.tenant.tenant_key:
+                raise ValidationError({"preview": "This preview belongs to another site."})
+            request.site_preview = True
         allowed = PUBLIC_CREATE_FIELDS.get(
             (self.required_module, self.resource_type), set()
         )
@@ -169,17 +195,32 @@ class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
     def finalize_response(self, request, response, *args, **kwargs):
         response = super().finalize_response(request, response, *args, **kwargs)
         if request.method in {"GET", "HEAD", "OPTIONS"} and response.status_code == 200:
-            patch_cache_control(
-                response,
-                public=True,
-                max_age=60,
-                s_maxage=300,
-                stale_while_revalidate=60,
-            )
+            if self.resource_type in {"notices", "publications"}:
+                # Expiry dates and media-rights changes must take effect without
+                # a stale edge response surviving past the next request.
+                patch_cache_control(
+                    response,
+                    public=True,
+                    max_age=0,
+                    s_maxage=0,
+                    must_revalidate=True,
+                )
+            else:
+                patch_cache_control(
+                    response,
+                    public=True,
+                    max_age=60,
+                    s_maxage=300,
+                    stale_while_revalidate=60,
+                )
             patch_vary_headers(response, ("X-Tenant-Key",))
         return response
 
     def initial(self, request, *args, **kwargs):
+        if (self.required_module, self.resource_type) == (
+            "document_management", "documents"
+        ):
+            raise NotFound("Internal documents are not available to the public site.")
         available = public_request_allowed(
             request.tenant, self.required_module, self.resource_type, request.method
         )
@@ -188,10 +229,39 @@ class PublicResourceViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mi
         return super().initial(request, *args, **kwargs)
 
     def get_queryset(self):
-        return self.queryset.filter(status=self.queryset.model.STATUS_PUBLISHED, visibility=self.queryset.model.VISIBILITY_PUBLIC)
+        model = self.queryset.model
+        queryset = self.queryset.filter(
+            status=model.STATUS_PUBLISHED,
+            visibility=model.VISIBILITY_PUBLIC,
+        )
+        try:
+            operational_field = model._meta.get_field("operational_status")
+        except FieldDoesNotExist:
+            operational_field = None
+        if operational_field and any(
+            value == "inactive" for value, _label in operational_field.choices
+        ):
+            queryset = queryset.exclude(operational_status="inactive")
+        if self.resource_type == "notices":
+            today = timezone.localdate()
+            queryset = queryset.filter(
+                models.Q(expires_at__isnull=True) | models.Q(expires_at__gte=today),
+                models.Q(published_at__isnull=True) | models.Q(published_at__lte=timezone.now()),
+            ).order_by("-is_pinned", "pin_order", "-published_at", "slug")
+        return queryset
 
     def perform_create(self, serializer):
-        serializer.save(slug=f"submission-{uuid4().hex}", status=self.queryset.model.STATUS_DRAFT, visibility=self.queryset.model.VISIBILITY_PRIVATE)
+        public_fields = {
+            "slug": f"submission-{uuid4().hex}",
+            "status": self.queryset.model.STATUS_DRAFT,
+            "visibility": self.queryset.model.VISIBILITY_PRIVATE,
+        }
+        workflow = RESOURCE_WORKFLOWS.get(
+            canonical_resource_path(self.required_module, self.resource_type)
+        )
+        if workflow:
+            public_fields["operational_status"] = workflow[0][0]
+        serializer.save(**public_fields)
 
 class BusinessProfileViewSet(AdminResourceViewSet):
     required_module = 'settings'
@@ -368,7 +438,10 @@ class TeamMembersPublicViewSet(PublicResourceViewSet):
     required_module = 'team_management'
     resource_type = 'team-members'
     queryset = TeamMembers.objects.all()
-    serializer_class = TeamMembersSerializer
+    serializer_class = PublicTeamMembersSerializer
+
+    def get_queryset(self):
+        return super().get_queryset().exclude(operational_status="inactive")
 
 class DepartmentsViewSet(AdminResourceViewSet):
     required_module = 'team_management'
@@ -414,7 +487,10 @@ class ServicesPublicViewSet(PublicResourceViewSet):
     required_module = 'service_catalog'
     resource_type = 'services'
     queryset = Services.objects.all()
-    serializer_class = ServicesSerializer
+    serializer_class = PublicServicesSerializer
+
+    def get_queryset(self):
+        return super().get_queryset().exclude(operational_status="inactive")
 
 class ServiceCategoriesViewSet(AdminResourceViewSet):
     required_module = 'service_catalog'
@@ -608,6 +684,9 @@ class ReviewsPublicViewSet(PublicResourceViewSet):
     queryset = Reviews.objects.all()
     serializer_class = ReviewsSerializer
 
+    def get_queryset(self):
+        return super().get_queryset().filter(operational_status="approved")
+
 class OffersViewSet(AdminResourceViewSet):
     required_module = 'offers'
     resource_type = 'offers'
@@ -656,6 +735,57 @@ class DocumentsPublicViewSet(PublicResourceViewSet):
     queryset = Documents.objects.all()
     serializer_class = DocumentsSerializer
 
+class SchoolNoticesViewSet(AdminResourceViewSet):
+    required_module = "blog"
+    resource_type = "notices"
+    queryset = SchoolNotices.objects.prefetch_related("attachments")
+    serializer_class = SchoolNoticesSerializer
+
+class SchoolNoticesPublicViewSet(PublicResourceViewSet):
+    required_module = "blog"
+    resource_type = "notices"
+    queryset = SchoolNotices.objects.prefetch_related("attachments")
+    serializer_class = PublicSchoolNoticesSerializer
+
+class SchoolPublicationsViewSet(AdminResourceViewSet):
+    required_module = "document_management"
+    resource_type = "publications"
+    queryset = SchoolPublications.objects.select_related("file_media")
+    serializer_class = SchoolPublicationsSerializer
+
+class SchoolPublicationsPublicViewSet(PublicResourceViewSet):
+    required_module = "document_management"
+    resource_type = "publications"
+    queryset = SchoolPublications.objects.select_related("file_media")
+    serializer_class = PublicSchoolPublicationsSerializer
+
+    def get_queryset(self):
+        today = timezone.localdate()
+        queryset = super().get_queryset().filter(
+            file_media__status=MediaBlock.STATUS_ACTIVE,
+            file_media__rights_status=MediaBlock.RIGHTS_CLEARED,
+            file_media__metadata__kind="document",
+        )
+        return queryset.filter(
+            models.Q(expires_at__isnull=True) | models.Q(expires_at__gte=today),
+            models.Q(file_media__rights_expires_at__isnull=True)
+            | models.Q(file_media__rights_expires_at__gte=today),
+            models.Q(published_at__isnull=True)
+            | models.Q(published_at__lte=timezone.now()),
+        )
+
+class PostsAdminResourceViewSet(AdminResourceViewSet):
+    required_module = "blog"
+    resource_type = "posts"
+    queryset = Post.objects.select_related("featured_media")
+    serializer_class = PostSerializer
+
+class PostsPublicResourceViewSet(PublicResourceViewSet):
+    required_module = "blog"
+    resource_type = "posts"
+    queryset = Post.objects.select_related("featured_media")
+    serializer_class = PostSerializer
+
 class AlbumsViewSet(AdminResourceViewSet):
     required_module = 'gallery'
     resource_type = 'albums'
@@ -703,6 +833,9 @@ class LocationsPublicViewSet(PublicResourceViewSet):
     resource_type = 'locations'
     queryset = Locations.objects.all()
     serializer_class = LocationsSerializer
+
+    def get_queryset(self):
+        return super().get_queryset().exclude(operational_status="inactive")
 
 class LeadsViewSet(AdminResourceViewSet):
     required_module = 'crm'
@@ -887,14 +1020,21 @@ class RoomTypesPublicViewSet(PublicResourceViewSet):
 class ProgramsViewSet(AdminResourceViewSet):
     required_module = 'admissions'
     resource_type = 'programs'
-    queryset = Programs.objects.all()
+    queryset = Programs.objects.select_related("featured_media").prefetch_related(
+        "curriculum_stages__subjects"
+    )
     serializer_class = ProgramsSerializer
 
 class ProgramsPublicViewSet(PublicResourceViewSet):
     required_module = 'admissions'
     resource_type = 'programs'
-    queryset = Programs.objects.all()
-    serializer_class = ProgramsSerializer
+    queryset = Programs.objects.select_related("featured_media").prefetch_related(
+        "curriculum_stages__subjects"
+    )
+    serializer_class = PublicProgramsSerializer
+
+    def get_queryset(self):
+        return super().get_queryset().exclude(operational_status="inactive")
 
 class ApplicationsViewSet(AdminResourceViewSet):
     required_module = 'admissions'
@@ -907,6 +1047,32 @@ class ApplicationsPublicViewSet(PublicResourceViewSet):
     resource_type = 'applications'
     queryset = Applications.objects.all()
     serializer_class = ApplicationsSerializer
+
+    def create(self, request, *args, **kwargs):
+        experience = getattr(request.tenant, "site_experience", None) or {}
+        if experience.get("id") == "school":
+            programme_label = str(request.data.get("program", "")).strip()
+            if not programme_label:
+                raise ValidationError({"program": "Choose a programme that is accepting applications."})
+
+            programmes = Programs.objects.filter(
+                status=Programs.STATUS_PUBLISHED,
+                visibility=Programs.VISIBILITY_PUBLIC,
+            ).exclude(operational_status="inactive").filter(
+                models.Q(title__iexact=programme_label)
+                | models.Q(name__iexact=programme_label)
+            )
+            today = timezone.localdate()
+            is_accepting = any(
+                (programme.application_start is not None or programme.application_end is not None)
+                and not (programme.application_start and programme.application_start > today)
+                and not (programme.application_end and programme.application_end < today)
+                for programme in programmes.only("application_start", "application_end")
+            )
+            if not is_accepting:
+                raise ValidationError({"program": "This programme is not currently accepting applications. Contact the school for intake information."})
+
+        return super().create(request, *args, **kwargs)
 
 class StudentsViewSet(AdminResourceViewSet):
     required_module = 'student_management'
@@ -993,6 +1159,8 @@ class PropertyInquiriesPublicViewSet(PublicResourceViewSet):
     serializer_class = PropertyInquiriesSerializer
 
 RESOURCE_VIEWSETS = {
+    ('blog', 'posts'): (PostsAdminResourceViewSet, PostsPublicResourceViewSet),
+    ('blog', 'notices'): (SchoolNoticesViewSet, SchoolNoticesPublicViewSet),
     ('settings', 'business-profile'): (BusinessProfileViewSet, BusinessProfilePublicViewSet),
     ('settings', 'social-links'): (SocialLinksViewSet, SocialLinksPublicViewSet),
     ('contact_management', 'forms'): (FormsViewSet, FormsPublicViewSet),
@@ -1030,6 +1198,7 @@ RESOURCE_VIEWSETS = {
     ('membership', 'plans'): (MembershipPlansViewSet, MembershipPlansPublicViewSet),
     ('membership', 'memberships'): (MembershipsViewSet, MembershipsPublicViewSet),
     ('document_management', 'documents'): (DocumentsViewSet, DocumentsPublicViewSet),
+    ('document_management', 'publications'): (SchoolPublicationsViewSet, SchoolPublicationsPublicViewSet),
     ('gallery', 'albums'): (AlbumsViewSet, AlbumsPublicViewSet),
     ('gallery', 'gallery-items'): (GalleryItemsViewSet, GalleryItemsPublicViewSet),
     ('gallery', 'projects'): (ProjectsViewSet, ProjectsPublicViewSet),

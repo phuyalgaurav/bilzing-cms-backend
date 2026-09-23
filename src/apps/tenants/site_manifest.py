@@ -12,6 +12,11 @@ from apps.cms.public_site import public_site_feature_payloads
 from .context import tenant_context
 from .databases import register_tenant_database
 from .models import TenantDomain
+from .experiences import (
+    EXPERIENCE_SCHEMA_VERSION,
+    validate_experience,
+    validate_published_experience,
+)
 from .theme import normalized_site_theme
 
 
@@ -123,6 +128,13 @@ def build_site_manifest(tenant, preview=False):
     if not isinstance(navigation_options, dict):
         navigation_options = {}
     hero = (tenant.site_draft_hero if preview else tenant.site_hero) or {}
+    experience = (
+        validate_experience(tenant.site_draft_experience, allow_unshipped=True)
+        if preview
+        else validate_published_experience(
+            tenant.site_experience, previous=tenant.site_experience
+        )
+    )
     features = public_site_feature_payloads(tenant, layout)
     with tenant_context(tenant.tenant_key):
         pages = list(
@@ -179,7 +191,9 @@ def build_site_manifest(tenant, preview=False):
         features, layout, hero, {page["path"] for page in content_pages}
     )
     manifest = {
+        "schema_version": EXPERIENCE_SCHEMA_VERSION,
         "version": tenant.site_manifest_version,
+        "experience": experience,
         "site": {
             "tenant_key": tenant.tenant_key,
             "name": tenant.name,
@@ -205,10 +219,10 @@ def build_site_manifest(tenant, preview=False):
         "pages": [*content_pages, *feature_pages],
         "features": features,
         "modules": [
-            module_api_payload(module_key, public=True, tenant=tenant)
+            module_api_payload(module_key, public=True, tenant=tenant, experience=experience)
             for module_key in tenant.enabled_modules
             if module_key in MODULE_APIS
-            and module_api_payload(module_key, public=True, tenant=tenant)["resources"]
+            and module_api_payload(module_key, public=True, tenant=tenant, experience=experience)["resources"]
         ],
     }
     if not preview:

@@ -1,7 +1,7 @@
 """Explicit serializers for every concrete optional CMS resource."""
 
 from django.utils import timezone
-from django.db import transaction
+from django.db import router, transaction
 from decimal import Decimal
 import json
 import re
@@ -9,10 +9,14 @@ from datetime import timedelta
 from uuid import uuid4
 from rest_framework import serializers
 
-from .media import media_rights_error, public_media_dto
+from .media import (
+    media_public_approval_error,
+    media_rights_error,
+    public_media_dto,
+)
 from .models import MediaBlock
 
-from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, JobPostings, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
+from .resource_models import (BusinessProfile, SocialLinks, Forms, Inquiries, SeoSettings, Redirects, Schema, AnalyticsEvents, Reports, Templates, NotificationSubscriptions, Authors, Categories, TeamMembers, Departments, JobPostings, Services, ServiceCategories, Products, ProductCategories, Variants, StockItems, Suppliers, Warehouses, Orders, PaymentMethods, PaymentRequests, DeliveryZones, Deliveries, Availability, Appointments, Customers, Reviews, Offers, MembershipPlans, Memberships, Documents, SchoolNotices, SchoolPublications, Albums, GalleryItems, Projects, Locations, Leads, Pipelines, QuoteRequests, Quotations, Invoices, SubscriptionPlans, RecurringSubscriptions, Events, Registrations, Faqs, FaqCategories, Patients, Treatments, Rooms, RoomTypes, Programs, Applications, Students, Classes, Cases, MenuSections, MenuItems, Properties, PropertyInquiries)
 from .resource_models import (
     AttendanceRecords,
     DocumentVersions,
@@ -20,6 +24,8 @@ from .resource_models import (
     OrderLines,
     QuotationLines,
     StockMovements,
+    ProgramCurriculumStage,
+    ProgramCurriculumSubject,
 )
 
 class ResourceSerializerMixin:
@@ -157,10 +163,28 @@ class FormsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
         read_only_fields = ("id", "created_at", "updated_at")
 
 class InquiriesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    consent = serializers.BooleanField(write_only=True, required=False)
+
     class Meta:
         model = Inquiries
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = ("id", "created_at", "updated_at", "consent_at")
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        request = self.context.get("request")
+        tenant = getattr(request, "tenant", None)
+        is_public_submission = request is not None and request.method == "POST" and not request.user.is_authenticated
+        selected = getattr(tenant, "site_draft_experience", None) if getattr(request, "site_preview", False) else getattr(tenant, "site_experience", None)
+        is_law = (selected or {}).get("id") == "law_firm"
+        if is_public_submission and is_law and attrs.get("consent") is not True:
+            raise serializers.ValidationError({"consent": "Agree to be contacted about this request before sending it."})
+        return attrs
+
+    def create(self, validated_data):
+        if validated_data.pop("consent", False):
+            validated_data["consent_at"] = timezone.now()
+        return super().create(validated_data)
 
 class SeoSettingsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -252,10 +276,134 @@ class CategoriesSerializer(ResourceSerializerMixin, serializers.ModelSerializer)
         read_only_fields = ("id", "created_at", "updated_at")
 
 class TeamMembersSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    photo_media_id = serializers.SlugRelatedField(
+        source="photo_media",
+        slug_field="asset_id",
+        queryset=MediaBlock.objects.filter(status=MediaBlock.STATUS_ACTIVE),
+        allow_null=True,
+        required=False,
+    )
+    photo_media = serializers.SerializerMethodField()
+    credentials = serializers.ListField(child=serializers.CharField(max_length=255), max_length=30, required=False)
+    jurisdictions = serializers.ListField(child=serializers.CharField(max_length=255), max_length=30, required=False)
+    languages = serializers.ListField(child=serializers.CharField(max_length=100), max_length=30, required=False)
+    specialties = serializers.ListField(child=serializers.CharField(max_length=160), max_length=30, required=False)
+    clinic_location_slugs = serializers.ListField(child=serializers.SlugField(max_length=220), max_length=20, required=False)
+
+    def validate_clinic_location_slugs(self, slugs):
+        if len(slugs) != len(set(slugs)):
+            raise serializers.ValidationError("Choose each clinic location only once.")
+        found = set(Locations.objects.filter(slug__in=slugs).values_list("slug", flat=True))
+        if found != set(slugs):
+            raise serializers.ValidationError("Every clinic location must belong to this tenant.")
+        return slugs
+
+    def _clinic_experience(self):
+        request = self.context.get("request")
+        tenant = getattr(request, "tenant", None)
+        if tenant is None:
+            return False
+        experience = tenant.site_draft_experience or tenant.site_experience or {}
+        return isinstance(experience, dict) and experience.get("id") == "clinic"
+
+    def get_photo_media(self, instance):
+        return public_media_dto(instance.photo_media) if instance.photo_media else None
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        media = attrs.get("photo_media", getattr(self.instance, "photo_media", None))
+        if media and (
+            not isinstance(media.metadata, dict)
+            or media.metadata.get("kind") != "image"
+        ):
+            raise serializers.ValidationError({"photo_media_id": "Choose an image asset."})
+        if "photo_media" in attrs:
+            attrs["photo"] = ""
+        if media and attrs.get("status", getattr(self.instance, "status", None)) == TeamMembers.STATUS_PUBLISHED:
+            error = (
+                media_public_approval_error(media, allowed_kinds={"image"})
+                if self._clinic_experience()
+                else media_rights_error(media)
+            )
+            if error:
+                raise serializers.ValidationError({"photo_media_id": error})
+        return attrs
+
     class Meta:
         model = TeamMembers
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = ("id", "photo", "created_at", "updated_at")
+
+
+class PublicTeamMembersSerializer(serializers.ModelSerializer):
+    """Only approved profile copy and tenant-owned media leave the public API."""
+
+    photo_media = serializers.SerializerMethodField()
+    clinic_locations = serializers.SerializerMethodField()
+
+    def _clinic_experience(self):
+        request = self.context.get("request")
+        tenant = getattr(request, "tenant", None)
+        if tenant is None:
+            return False
+        experience = tenant.site_experience or {}
+        return isinstance(experience, dict) and experience.get("id") == "clinic"
+
+    def get_photo_media(self, instance):
+        media = instance.photo_media
+        if not media:
+            return None
+        if self._clinic_experience():
+            if media_public_approval_error(media, allowed_kinds={"image"}):
+                return None
+        elif media_rights_error(media):
+            return None
+        return public_media_dto(media)
+
+    def get_clinic_locations(self, instance):
+        request = self.context.get("request")
+        tenant = getattr(request, "tenant", None)
+        if not self._clinic_experience() or tenant is None or not tenant.has_module("location_management"):
+            return []
+        slugs = instance.clinic_location_slugs
+        if not isinstance(slugs, list):
+            return []
+        cache = self.context.setdefault("_public_clinic_locations", {})
+        missing = [slug for slug in slugs if isinstance(slug, str) and slug not in cache]
+        if missing:
+            records = Locations.objects.select_related("media").filter(
+                slug__in=missing,
+                status=Locations.STATUS_PUBLISHED,
+                visibility=Locations.VISIBILITY_PUBLIC,
+            ).exclude(operational_status="inactive")
+            for location in records:
+                image = location.media
+                approved_image = (
+                    public_media_dto(image)
+                    if image and not media_public_approval_error(image, allowed_kinds={"image"})
+                    else None
+                )
+                cache[location.slug] = {
+                    "slug": location.slug,
+                    "name": location.name,
+                    "address": location.address or "",
+                    "phone": location.phone or "",
+                    "directions": location.directions,
+                    "parking_info": location.parking_info,
+                    "opening_hours": location.opening_hours if isinstance(location.opening_hours, dict) else {},
+                    "map_links": location.map_links,
+                    "media": approved_image,
+                }
+            for slug in missing:
+                cache.setdefault(slug, None)
+        return [cache[slug] for slug in slugs if isinstance(slug, str) and cache.get(slug)]
+
+    class Meta:
+        model = TeamMembers
+        fields = (
+            "slug", "title", "name", "role", "bio", "credentials", "jurisdictions",
+            "languages", "specialties", "clinic_locations", "photo_media", "url", "sort_order",
+        )
 
 class DepartmentsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -270,10 +418,78 @@ class JobPostingsSerializer(ResourceSerializerMixin, serializers.ModelSerializer
         read_only_fields = ("id", "created_at", "updated_at")
 
 class ServicesSerializer(PrimaryMediaResourceSerializer):
+    scope = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=30, required=False)
+    process = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=30, required=False)
+    related_practitioners = serializers.ListField(child=serializers.SlugField(max_length=220), max_length=20, required=False)
+
+    def validate_related_practitioners(self, slugs):
+        if len(slugs) != len(set(slugs)):
+            raise serializers.ValidationError("Choose each practitioner only once.")
+        found = set(TeamMembers.objects.filter(slug__in=slugs).values_list("slug", flat=True))
+        if found != set(slugs):
+            raise serializers.ValidationError("Every practitioner must belong to this tenant.")
+        return slugs
+
+    def _clinic_experience(self):
+        request = self.context.get("request")
+        tenant = getattr(request, "tenant", None)
+        if tenant is None:
+            return False
+        experience = tenant.site_draft_experience or tenant.site_experience or {}
+        return isinstance(experience, dict) and experience.get("id") == "clinic"
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        media = attrs.get("media", getattr(self.instance, "media", None))
+        status = attrs.get("status", getattr(self.instance, "status", "draft"))
+        if self._clinic_experience() and media and status == Services.STATUS_PUBLISHED:
+            if error := media_public_approval_error(media, allowed_kinds={"image"}):
+                raise serializers.ValidationError({"media_id": error})
+        return attrs
+
     class Meta:
         model = Services
         fields = "__all__"
         read_only_fields = ("id", "image", "created_at", "updated_at")
+
+
+class PublicServicesSerializer(serializers.ModelSerializer):
+    """A service can link only to practitioner profiles currently public."""
+
+    media = serializers.SerializerMethodField()
+    related_practitioners = serializers.SerializerMethodField()
+
+    def get_media(self, instance):
+        media = instance.media
+        if not media:
+            return None
+        request = self.context.get("request")
+        tenant = getattr(request, "tenant", None)
+        experience = getattr(tenant, "site_experience", None) if tenant else None
+        if isinstance(experience, dict) and experience.get("id") == "clinic":
+            return public_media_dto(media) if not media_public_approval_error(media, allowed_kinds={"image"}) else None
+        return public_media_dto(media) if not media_rights_error(media) else None
+
+    def get_related_practitioners(self, instance):
+        slugs = instance.related_practitioners
+        if not isinstance(slugs, list):
+            return []
+        approved = set(
+            TeamMembers.objects.filter(
+                slug__in=[slug for slug in slugs if isinstance(slug, str)],
+                status=TeamMembers.STATUS_PUBLISHED,
+                visibility=TeamMembers.VISIBILITY_PUBLIC,
+            ).exclude(operational_status="inactive").values_list("slug", flat=True)
+        )
+        return [slug for slug in slugs if isinstance(slug, str) and slug in approved]
+
+    class Meta:
+        model = Services
+        fields = (
+            "slug", "title", "name", "description", "category", "scope", "process",
+            "preparation", "related_practitioners", "media", "price",
+            "duration", "duration_minutes", "sort_order",
+        )
 
 class ServiceCategoriesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -388,6 +604,225 @@ class DocumentsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
         model = Documents
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
+
+
+def _public_attachment_dto(media):
+    """Return only download/display data; never publish private rights metadata."""
+    dto = public_media_dto(media)
+    return {
+        key: dto[key]
+        for key in ("id", "url", "kind", "mime_type", "bytes", "title", "alt", "credit")
+    }
+
+
+class SchoolNoticesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    title = serializers.CharField(max_length=255, allow_blank=False)
+    attachment_media_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        max_length=20,
+        required=False,
+        write_only=True,
+    )
+    attachments = serializers.SerializerMethodField()
+
+    def get_attachments(self, instance):
+        return [
+            public_media_dto(media)
+            for media in instance.attachments.all().order_by("title", "asset_id")
+        ]
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        attachment_ids = attrs.get("attachment_media_ids")
+        using = (
+            self.instance._state.db
+            if self.instance is not None and self.instance._state.db
+            else router.db_for_write(SchoolNotices)
+        )
+        if attachment_ids is None:
+            attachments = list(self.instance.attachments.using(using).all()) if self.instance else []
+        else:
+            if len(attachment_ids) != len(set(attachment_ids)):
+                raise serializers.ValidationError({"attachment_media_ids": "An asset may appear only once."})
+            assets_by_id = {
+                str(asset.asset_id): asset
+                for asset in MediaBlock.objects.using(using).filter(
+                    asset_id__in=attachment_ids,
+                    status=MediaBlock.STATUS_ACTIVE,
+                )
+            }
+            if len(assets_by_id) != len(attachment_ids):
+                raise serializers.ValidationError(
+                    {"attachment_media_ids": "Choose active media from this tenant's library."}
+                )
+            attachments = [assets_by_id[str(asset_id)] for asset_id in attachment_ids]
+        status = attrs.get("status", getattr(self.instance, "status", SchoolNotices.STATUS_DRAFT))
+        visibility = attrs.get(
+            "visibility",
+            getattr(self.instance, "visibility", SchoolNotices.VISIBILITY_PRIVATE),
+        )
+        expires_at = attrs.get("expires_at", getattr(self.instance, "expires_at", None))
+        if (
+            status == SchoolNotices.STATUS_PUBLISHED
+            and visibility == SchoolNotices.VISIBILITY_PUBLIC
+            and expires_at is not None
+            and expires_at < timezone.localdate()
+        ):
+            raise serializers.ValidationError({"expires_at": "An expired notice cannot be published."})
+        if status == SchoolNotices.STATUS_PUBLISHED and visibility == SchoolNotices.VISIBILITY_PUBLIC:
+            body = attrs.get("body", getattr(self.instance, "body", ""))
+            if not isinstance(body, str) or not body.strip():
+                raise serializers.ValidationError({"body": "Add the notice text before publishing."})
+            for media in attachments:
+                if error := media_public_approval_error(
+                    media, allowed_kinds={"document", "image"}
+                ):
+                    raise serializers.ValidationError({"attachment_media_ids": error})
+        return attrs
+
+    @staticmethod
+    def _set_attachments(instance, attachment_ids, using):
+        if attachment_ids is None:
+            return
+        assets = MediaBlock.objects.using(using).filter(
+            asset_id__in=attachment_ids,
+            status=MediaBlock.STATUS_ACTIVE,
+        )
+        instance.attachments.set(assets)
+
+    def create(self, validated_data):
+        attachment_ids = validated_data.pop("attachment_media_ids", None)
+        using = router.db_for_write(SchoolNotices)
+        with transaction.atomic(using=using):
+            instance = super().create(validated_data)
+            self._set_attachments(instance, attachment_ids, instance._state.db or using)
+        return instance
+
+    def update(self, instance, validated_data):
+        attachment_ids = validated_data.pop("attachment_media_ids", None)
+        using = instance._state.db or router.db_for_write(SchoolNotices, instance=instance)
+        with transaction.atomic(using=using):
+            instance = super().update(instance, validated_data)
+            self._set_attachments(instance, attachment_ids, instance._state.db or using)
+        return instance
+
+    class Meta:
+        model = SchoolNotices
+        fields = (
+            "id", "title", "slug", "status", "visibility", "published_at",
+            "sort_order", "category", "locale", "summary", "body", "expires_at",
+            "is_pinned", "pin_order", "attachment_media_ids", "attachments",
+            "created_at", "updated_at",
+        )
+        read_only_fields = ("id", "attachments", "created_at", "updated_at")
+
+
+class PublicSchoolNoticesSerializer(serializers.ModelSerializer):
+    attachments = serializers.SerializerMethodField()
+
+    def get_attachments(self, instance):
+        return [
+            _public_attachment_dto(media)
+            for media in instance.attachments.all().order_by("title", "asset_id")
+            if not media_public_approval_error(
+                media, allowed_kinds={"document", "image"}
+            )
+        ]
+
+    class Meta:
+        model = SchoolNotices
+        fields = (
+            "slug", "title", "category", "locale", "summary", "body",
+            "published_at", "expires_at", "is_pinned", "pin_order", "attachments",
+        )
+
+
+class SchoolPublicationsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    title = serializers.CharField(max_length=255, allow_blank=False)
+    file_media_id = serializers.SlugRelatedField(
+        source="file_media",
+        slug_field="asset_id",
+        queryset=MediaBlock.objects.filter(status=MediaBlock.STATUS_ACTIVE),
+        allow_null=True,
+        required=False,
+    )
+    file_media = serializers.SerializerMethodField()
+
+    def get_file_media(self, instance):
+        media = instance.file_media
+        if not media:
+            return None
+        request = self.context.get("request")
+        if request is not None and request.user.is_authenticated:
+            return public_media_dto(media)
+        if media_public_approval_error(media, allowed_kinds={"document"}):
+            return None
+        return _public_attachment_dto(media)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        media = attrs.get("file_media", getattr(self.instance, "file_media", None))
+        status = attrs.get(
+            "status", getattr(self.instance, "status", SchoolPublications.STATUS_DRAFT)
+        )
+        visibility = attrs.get(
+            "visibility",
+            getattr(self.instance, "visibility", SchoolPublications.VISIBILITY_PRIVATE),
+        )
+        expires_at = attrs.get("expires_at", getattr(self.instance, "expires_at", None))
+        publicly_published = (
+            status == SchoolPublications.STATUS_PUBLISHED
+            and visibility == SchoolPublications.VISIBILITY_PUBLIC
+        )
+        if publicly_published and media is None:
+            raise serializers.ValidationError({"file_media_id": "Choose a publication file before publishing."})
+        metadata = media.metadata if media and isinstance(media.metadata, dict) else {}
+        if media and metadata.get("kind") != "document":
+            raise serializers.ValidationError({"file_media_id": "Choose a document from the Media Library."})
+        if (
+            publicly_published
+            and expires_at is not None
+            and expires_at < timezone.localdate()
+        ):
+            raise serializers.ValidationError({"expires_at": "An expired publication cannot be published."})
+        if publicly_published and media:
+            if error := media_public_approval_error(media, allowed_kinds={"document"}):
+                raise serializers.ValidationError({"file_media_id": error})
+        return attrs
+
+    class Meta:
+        model = SchoolPublications
+        fields = (
+            "id", "title", "slug", "status", "visibility", "published_at",
+            "sort_order", "category", "locale", "description", "expires_at",
+            "file_media_id", "file_media", "created_at", "updated_at",
+        )
+        read_only_fields = ("id", "file_media", "created_at", "updated_at")
+
+
+class PublicSchoolPublicationsSerializer(serializers.ModelSerializer):
+    file_media_id = serializers.SerializerMethodField()
+    file_media = serializers.SerializerMethodField()
+
+    def _approved_media(self, instance):
+        media = instance.file_media
+        return media if not media_public_approval_error(media, allowed_kinds={"document"}) else None
+
+    def get_file_media_id(self, instance):
+        media = self._approved_media(instance)
+        return str(media.asset_id) if media else None
+
+    def get_file_media(self, instance):
+        media = self._approved_media(instance)
+        return _public_attachment_dto(media) if media else None
+
+    class Meta:
+        model = SchoolPublications
+        fields = (
+            "slug", "title", "category", "locale", "description", "published_at",
+            "expires_at", "sort_order", "file_media_id", "file_media",
+        )
+
 
 class AlbumsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -544,11 +979,308 @@ class RoomTypesSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
         fields = "__all__"
         read_only_fields = ("id", "created_at", "updated_at")
 
+class ProgramCurriculumSubjectInputSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(required=False)
+    display_order = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = ProgramCurriculumSubject
+        fields = (
+            "id", "code", "title", "theory_hours", "practical_hours",
+            "maximum_marks", "pass_marks", "display_order",
+        )
+        extra_kwargs = {"title": {"max_length": 255, "required": False}}
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        maximum = attrs.get("maximum_marks", getattr(self.instance, "maximum_marks", None))
+        passing = attrs.get("pass_marks", getattr(self.instance, "pass_marks", None))
+        if maximum is not None and passing is not None and passing > maximum:
+            raise serializers.ValidationError({"pass_marks": "Pass marks cannot exceed maximum marks."})
+        return attrs
+
+
+class ProgramCurriculumStageInputSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(required=False)
+    subjects = ProgramCurriculumSubjectInputSerializer(many=True, required=False, max_length=120)
+    display_order = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = ProgramCurriculumStage
+        fields = (
+            "id", "title", "year_number", "semester_number", "display_order",
+            "subjects",
+        )
+        extra_kwargs = {"title": {"max_length": 255, "required": False}}
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        subjects = attrs.get("subjects")
+        subject_ids = [subject.get("id") for subject in subjects or () if subject.get("id")]
+        if len(subject_ids) != len(set(subject_ids)):
+            raise serializers.ValidationError({"subjects": "A subject may appear only once."})
+        return attrs
+
+
+class PublicProgramCurriculumSubjectSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProgramCurriculumSubject
+        fields = (
+            "code", "title", "theory_hours", "practical_hours",
+            "maximum_marks", "pass_marks", "display_order",
+        )
+
+
+class PublicProgramCurriculumStageSerializer(serializers.ModelSerializer):
+    subjects = PublicProgramCurriculumSubjectSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = ProgramCurriculumStage
+        fields = ("title", "year_number", "semester_number", "display_order", "subjects")
+
+
 class ProgramsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
+    featured_media_id = serializers.SlugRelatedField(
+        source="featured_media",
+        slug_field="asset_id",
+        queryset=MediaBlock.objects.filter(status=MediaBlock.STATUS_ACTIVE),
+        allow_null=True,
+        required=False,
+    )
+    featured_media = serializers.SerializerMethodField()
+    competencies = serializers.ListField(
+        child=serializers.CharField(max_length=500), max_length=100, required=False
+    )
+    curriculum_stages = ProgramCurriculumStageInputSerializer(
+        many=True, required=False, max_length=80
+    )
+
+    def get_featured_media(self, instance):
+        media = instance.featured_media
+        request = self.context.get("request")
+        if media and request is not None and not request.user.is_authenticated and media_rights_error(media):
+            return None
+        return public_media_dto(media) if media else None
+
+    def validate_curriculum_stages(self, stages):
+        stage_ids = [stage.get("id") for stage in stages if stage.get("id")]
+        if len(stage_ids) != len(set(stage_ids)):
+            raise serializers.ValidationError("A curriculum stage may appear only once.")
+        using = (
+            self.instance._state.db
+            if self.instance is not None and self.instance._state.db
+            else router.db_for_write(ProgramCurriculumStage)
+        )
+        existing_stage_ids = set(
+            self.instance.curriculum_stages.using(using).values_list("pk", flat=True)
+        ) if self.instance is not None else set()
+        if not set(stage_ids) <= existing_stage_ids:
+            raise serializers.ValidationError("A stage ID must belong to this programme.")
+        existing_stages = {
+            stage.pk: stage
+            for stage in self.instance.curriculum_stages.using(using).all()
+        } if self.instance is not None else {}
+        for stage in stages:
+            stage_id = stage.get("id")
+            existing_stage = existing_stages.get(stage_id)
+            if existing_stage is None and not stage.get("title"):
+                raise serializers.ValidationError(
+                    "A new curriculum stage requires a title."
+                )
+            year_number = stage.get(
+                "year_number",
+                existing_stage.year_number if existing_stage is not None else None,
+            )
+            semester_number = stage.get(
+                "semester_number",
+                existing_stage.semester_number if existing_stage is not None else None,
+            )
+            if semester_number is not None and year_number is None:
+                raise serializers.ValidationError(
+                    {"curriculum_stages": "A semester must belong to a curriculum year."}
+                )
+            subject_ids = [
+                subject.get("id")
+                for subject in stage.get("subjects", ())
+                if subject.get("id")
+            ]
+            if len(subject_ids) != len(set(subject_ids)):
+                raise serializers.ValidationError("A subject may appear only once in a stage.")
+            existing_subjects = {
+                subject.pk: subject
+                for subject in ProgramCurriculumSubject.objects.using(using).filter(
+                    stage_id=stage_id,
+                    stage__program=self.instance,
+                )
+            } if stage_id and self.instance is not None else {}
+            if subject_ids:
+                owned_subject_ids = set(
+                    existing_subjects
+                )
+                if not set(subject_ids) <= owned_subject_ids:
+                    raise serializers.ValidationError(
+                        "A subject ID must belong to the supplied curriculum stage."
+                    )
+            for subject in stage.get("subjects", ()):
+                subject_id = subject.get("id")
+                existing_subject = existing_subjects.get(subject_id)
+                if existing_subject is None and not subject.get("title"):
+                    raise serializers.ValidationError(
+                        "A new curriculum subject requires a title."
+                    )
+                maximum = subject.get(
+                    "maximum_marks",
+                    existing_subject.maximum_marks
+                    if existing_subject is not None else None,
+                )
+                passing = subject.get(
+                    "pass_marks",
+                    existing_subject.pass_marks
+                    if existing_subject is not None else None,
+                )
+                if maximum is not None and passing is not None and passing > maximum:
+                    raise serializers.ValidationError({
+                        "curriculum_stages": "Pass marks cannot exceed maximum marks."
+                    })
+        return stages
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        start = attrs.get("application_start", getattr(self.instance, "application_start", None))
+        end = attrs.get("application_end", getattr(self.instance, "application_end", None))
+        if start and end and end < start:
+            raise serializers.ValidationError(
+                {"application_end": "The application end date must be on or after its start date."}
+            )
+        media = attrs.get("featured_media", getattr(self.instance, "featured_media", None))
+        if media and (
+            not isinstance(media.metadata, dict)
+            or media.metadata.get("kind") != "image"
+        ):
+            raise serializers.ValidationError({"featured_media_id": "Choose an image asset."})
+        status = attrs.get("status", getattr(self.instance, "status", Programs.STATUS_DRAFT))
+        if media and status == Programs.STATUS_PUBLISHED:
+            if error := media_rights_error(media):
+                raise serializers.ValidationError({"featured_media_id": error})
+        if media:
+            attrs["image"] = ""
+        return attrs
+
+    def _replace_curriculum(self, program, stage_values, using):
+        existing_stages = {
+            stage.pk: stage
+            for stage in ProgramCurriculumStage.objects.using(using).filter(program=program)
+        }
+        retained_stage_ids = []
+        for position, stage_data in enumerate(stage_values):
+            values = dict(stage_data)
+            subjects = values.pop("subjects", serializers.empty)
+            stage_id = values.pop("id", None)
+            stage = existing_stages.get(stage_id) if stage_id else None
+            if stage_id and stage is None:
+                raise serializers.ValidationError(
+                    {"curriculum_stages": "A stage ID must belong to this programme."}
+                )
+            stage = stage or ProgramCurriculumStage(program=program)
+            for field in ("title", "year_number", "semester_number"):
+                if field in values:
+                    setattr(stage, field, values[field])
+            stage.display_order = position
+            stage.save(using=using)
+            retained_stage_ids.append(stage.pk)
+            if subjects is not serializers.empty:
+                self._replace_subjects(stage, subjects, using)
+        ProgramCurriculumStage.objects.using(using).filter(program=program).exclude(
+            pk__in=retained_stage_ids
+        ).delete()
+
+    @staticmethod
+    def _replace_subjects(stage, subject_values, using):
+        existing_subjects = {
+            subject.pk: subject
+            for subject in ProgramCurriculumSubject.objects.using(using).filter(stage=stage)
+        }
+        retained_subject_ids = []
+        for position, subject_data in enumerate(subject_values):
+            values = dict(subject_data)
+            subject_id = values.pop("id", None)
+            subject = existing_subjects.get(subject_id) if subject_id else None
+            if subject_id and subject is None:
+                raise serializers.ValidationError(
+                    {"curriculum_stages": "A subject ID must belong to this stage."}
+                )
+            subject = subject or ProgramCurriculumSubject(stage=stage)
+            for field in (
+                "code", "title", "theory_hours", "practical_hours",
+                "maximum_marks", "pass_marks",
+            ):
+                if field in values:
+                    setattr(subject, field, values[field])
+            subject.display_order = position
+            subject.save(using=using)
+            retained_subject_ids.append(subject.pk)
+        ProgramCurriculumSubject.objects.using(using).filter(stage=stage).exclude(
+            pk__in=retained_subject_ids
+        ).delete()
+
+    def create(self, validated_data):
+        stage_values = validated_data.pop("curriculum_stages", serializers.empty)
+        using = router.db_for_write(Programs)
+        with transaction.atomic(using=using):
+            program = super().create(validated_data)
+            if stage_values is not serializers.empty:
+                self._replace_curriculum(program, stage_values, program._state.db or using)
+            return program
+
+    def update(self, instance, validated_data):
+        stage_values = validated_data.pop("curriculum_stages", serializers.empty)
+        using = instance._state.db or router.db_for_write(Programs, instance=instance)
+        with transaction.atomic(using=using):
+            program = super().update(instance, validated_data)
+            if stage_values is not serializers.empty:
+                self._replace_curriculum(program, stage_values, program._state.db or using)
+            return program
+
     class Meta:
         model = Programs
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = (
+            "id", "image", "curriculum", "created_at", "updated_at",
+        )
+
+
+class PublicProgramsSerializer(serializers.ModelSerializer):
+    featured_media_id = serializers.SerializerMethodField()
+    featured_media = serializers.SerializerMethodField()
+    competencies = serializers.SerializerMethodField()
+    curriculum_stages = PublicProgramCurriculumStageSerializer(many=True, read_only=True)
+
+    def get_featured_media_id(self, instance):
+        media = instance.featured_media
+        return str(media.asset_id) if media and not media_rights_error(media) else None
+
+    def get_featured_media(self, instance):
+        media = instance.featured_media
+        return public_media_dto(media) if media and not media_rights_error(media) else None
+
+    def get_competencies(self, instance):
+        values = instance.competencies
+        if not isinstance(values, list):
+            return []
+        return [
+            value.strip()
+            for value in values[:100]
+            if isinstance(value, str) and value.strip()
+        ]
+
+    class Meta:
+        model = Programs
+        fields = (
+            "slug", "title", "name", "description", "programme_type", "locale", "award",
+            "duration_months", "requirements", "competencies", "application_start",
+            "application_end", "price", "sort_order", "featured_media_id",
+            "featured_media", "curriculum_stages",
+        )
 
 class ApplicationsSerializer(ResourceSerializerMixin, serializers.ModelSerializer):
     class Meta:
@@ -612,6 +1344,7 @@ RESOURCE_SERIALIZERS = {
     ('notifications', 'subscriptions'): NotificationSubscriptionsSerializer,
     ('blog', 'authors'): AuthorsSerializer,
     ('blog', 'categories'): CategoriesSerializer,
+    ('blog', 'notices'): SchoolNoticesSerializer,
     ('team_management', 'team-members'): TeamMembersSerializer,
     ('team_management', 'departments'): DepartmentsSerializer,
     ('team_management', 'job-postings'): JobPostingsSerializer,
@@ -635,6 +1368,7 @@ RESOURCE_SERIALIZERS = {
     ('membership', 'plans'): MembershipPlansSerializer,
     ('membership', 'memberships'): MembershipsSerializer,
     ('document_management', 'documents'): DocumentsSerializer,
+    ('document_management', 'publications'): SchoolPublicationsSerializer,
     ('gallery', 'albums'): AlbumsSerializer,
     ('gallery', 'gallery-items'): GalleryItemsSerializer,
     ('gallery', 'projects'): ProjectsSerializer,

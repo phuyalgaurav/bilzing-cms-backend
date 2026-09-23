@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import io
+import json
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -9,6 +10,9 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from django.contrib import admin
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.management import call_command, CommandError
+from django.core.cache import cache
 from django.core import mail, signing
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connections
@@ -24,7 +28,12 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from apps.tenants.context import tenant_context
 from apps.tenants.databases import register_tenant_database
 from apps.tenants.middleware import ADMIN_TENANT_SESSION_KEY
-from apps.tenants.models import DeploymentLog, TenantDomain, TenantSite
+from apps.tenants.models import (
+    DeploymentLog,
+    TenantDomain,
+    TenantSite,
+    TenantSiteSnapshot,
+)
 from apps.tenants.modules import MODULE_CATALOG
 from apps.tenants.services.account_email import password_reset_version
 from apps.tenants.signals import allow_active_tenant_cors_origin
@@ -50,11 +59,12 @@ from .module_api import (
     PUBLIC_CREATE_FIELDS,
     resource_fields,
 )
-from .resource_models import RESOURCE_MODELS, resource_model
+from .resource_models import RESOURCE_MODELS, Locations, Services, TeamMembers, resource_model
 from .resource_serializers import (
     GalleryItemsSerializer,
     ProductsSerializer,
     ServicesSerializer,
+    TeamMembersSerializer,
 )
 from .serializers import MediaBlockSerializer
 
@@ -198,6 +208,10 @@ class TenantIsolationAPITests(TransactionTestCase):
     tenant_key = "test-tenant"
 
     def setUp(self):
+        # Throttles use the shared Redis cache; isolate rate-limit state between
+        # TransactionTestCase methods so password-recovery tests do not depend
+        # on execution order or prior local runs.
+        cache.clear()
         with patch("apps.tenants.tasks.provision_tenant_task.delay"):
             self.tenant = TenantSite.objects.create(
                 name="Test Tenant",
@@ -278,9 +292,9 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.tenant.site_draft_layout = {"pages": {"/draft-only": {"sections": []}}}
         self.tenant.save()
         # Also cover the legacy GET payload that was never exercised previously.
-        self.assertEqual(
-            self.client.get("/api/v1/admin/site-builder/", **headers).status_code, 200
-        )
+        site_response = self.client.get("/api/v1/admin/site-builder/", **headers)
+        self.assertEqual(site_response.status_code, 200)
+        self.assertEqual(site_response.data["site"], {"name": self.tenant.name, "tenant_key": self.tenant_key})
         response = self.client.get(endpoint, **headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(set(response.data), {"site_hero", "manifest_version"})
@@ -306,6 +320,14 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(self.tenant.site_draft_seo, {"title": "Unpublished title"})
         self.assertIn("/draft-only", self.tenant.site_draft_layout["pages"])
         self.assertEqual(len(self.tenant.site_layout["pages"]["/"]["sections"]), 2)
+        snapshots = list(
+            TenantSiteSnapshot.objects.filter(tenant=self.tenant).order_by("content_revision")
+        )
+        self.assertEqual([snapshot.content_revision for snapshot in snapshots], [1, 2])
+        self.assertEqual(snapshots[-1].created_by_id, user.pk)
+        self.assertEqual(snapshots[-1].configuration["site_hero"], hero)
+        self.assertEqual(snapshots[-1].configuration["site_seo"], {"title": "Live title"})
+        self.assertEqual(len(snapshots[-1].checksum), 64)
         self.assertEqual(
             self.client.patch(
                 endpoint, {"site_seo": {}}, format="json", **headers
@@ -316,6 +338,201 @@ class TenantIsolationAPITests(TransactionTestCase):
         user.is_staff = False
         user.save(update_fields=["is_staff"])
         self.assertEqual(self.client.get(endpoint, **headers).status_code, 403)
+
+    def test_site_builder_publish_creates_immutable_full_site_snapshots(self):
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+
+        for title in ("First published title", "Second published title"):
+            draft = self.client.patch(
+                "/api/v1/admin/site-builder/",
+                {"site_seo": {"title": title}},
+                format="json",
+                **headers,
+            )
+            self.assertEqual(draft.status_code, 200, draft.data)
+            published = self.client.post(
+                "/api/v1/admin/site-builder/",
+                {"action": "publish"},
+                format="json",
+                **headers,
+            )
+            self.assertEqual(published.status_code, 200, published.data)
+
+        snapshots = list(
+            TenantSiteSnapshot.objects.filter(tenant=self.tenant).order_by("content_revision")
+        )
+        self.assertEqual([snapshot.content_revision for snapshot in snapshots], [1, 2])
+        self.assertTrue(all(snapshot.schema_version == 1 for snapshot in snapshots))
+        self.assertEqual(
+            [snapshot.configuration["site_seo"]["title"] for snapshot in snapshots],
+            ["First published title", "Second published title"],
+        )
+        self.assertTrue(all(snapshot.created_by_id == user.pk for snapshot in snapshots))
+
+        checksum = snapshots[0].checksum
+        snapshots[0].configuration["site_seo"]["title"] = "Tampered"
+        with self.assertRaises(DjangoValidationError):
+            snapshots[0].save()
+        with self.assertRaises(DjangoValidationError):
+            snapshots[0].delete()
+        snapshots[0].refresh_from_db()
+        self.assertEqual(snapshots[0].configuration["site_seo"]["title"], "First published title")
+        self.assertEqual(snapshots[0].checksum, checksum)
+
+    def test_site_builder_diagnostics_show_route_mapping_and_missing_capabilities(self):
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        self.tenant.site_layout = {
+            "pages": {
+                "/old": {"sections": []},
+                "/services": {"sections": [{"id": "service-grid", "type": "services"}]},
+            }
+        }
+        self.tenant.save(update_fields=["site_layout", "updated_at"])
+        draft = {
+            "pages": {
+                "/admissions": {"sections": []},
+                "/services": {
+                    "public_path": "/work",
+                    "sections": [{"id": "practice-list", "type": "services"}],
+                },
+            }
+        }
+        response = self.client.patch(
+            "/api/v1/admin/site-builder/",
+            {"site_layout": draft},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        diff = response.data["site_configuration_diff"]
+        self.assertEqual(diff["added_routes"], ["/admissions", "/work"])
+        self.assertEqual(diff["removed_routes"], ["/old"])
+        self.assertEqual(diff["section_mappings"], [{
+            "path": "/services",
+            "retained": [],
+            "added": ["practice-list"],
+            "removed": ["service-grid"],
+            "changed": [],
+        }])
+        diagnostics = response.data["site_publish_diagnostics"]
+        self.assertTrue(diagnostics["ready"])
+        self.assertEqual(diagnostics["blockers"], [])
+        self.assertEqual(
+            diagnostics["configured_routes_without_capabilities"],
+            [{"path": "/admissions", "title": "Admissions", "module": "admissions"}],
+        )
+        admissions = next(item for item in diagnostics["feature_inventory"] if item["path"] == "/admissions")
+        self.assertFalse(admissions["module_enabled"])
+
+    def test_snapshot_restore_is_scoped_dry_run_guarded_and_audited(self):
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        endpoint = "/api/v1/admin/site-builder/"
+        for title in ("Restorable title", "Current title"):
+            saved = self.client.patch(
+                endpoint,
+                {"site_seo": {"title": title}},
+                format="json",
+                **headers,
+            )
+            self.assertEqual(saved.status_code, 200, saved.data)
+            published = self.client.post(
+                endpoint,
+                {"action": "publish"},
+                format="json",
+                **headers,
+            )
+            self.assertEqual(published.status_code, 200, published.data)
+        self.tenant.refresh_from_db()
+        manifest_version = self.tenant.site_manifest_version
+        draft_seo = copy.deepcopy(self.tenant.site_draft_seo)
+        output = io.StringIO()
+        call_command(
+            "restore_site_snapshot",
+            tenant_key=self.tenant_key,
+            snapshot_revision=1,
+            stdout=output,
+        )
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["mode"], "dry_run")
+        self.assertEqual(plan["changed_fields"], ["site_seo"])
+        self.assertEqual(plan["expected_manifest_version"], manifest_version)
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.site_seo, {"title": "Current title"})
+        self.assertEqual(self.tenant.site_draft_seo, draft_seo)
+        self.assertFalse(
+            DeploymentLog.objects.filter(tenant=self.tenant, status="site_restore").exists()
+        )
+
+        with self.assertRaises(CommandError):
+            call_command(
+                "restore_site_snapshot",
+                tenant_key=self.tenant_key,
+                snapshot_revision=1,
+                apply=True,
+                confirm_tenant_key="wrong-tenant",
+                expected_manifest_version=manifest_version,
+                actor_email=user.email,
+                stdout=io.StringIO(),
+            )
+        with self.assertRaises(CommandError):
+            call_command(
+                "restore_site_snapshot",
+                tenant_key=self.tenant_key,
+                snapshot_revision=1,
+                apply=True,
+                confirm_tenant_key=self.tenant_key,
+                expected_manifest_version=manifest_version - 1,
+                actor_email=user.email,
+                stdout=io.StringIO(),
+            )
+
+        output = io.StringIO()
+        call_command(
+            "restore_site_snapshot",
+            tenant_key=self.tenant_key,
+            snapshot_revision=1,
+            apply=True,
+            confirm_tenant_key=self.tenant_key,
+            expected_manifest_version=manifest_version,
+            actor_email=user.email,
+            stdout=output,
+        )
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["mode"], "applied")
+        self.assertEqual(result["restored_snapshot_revision"], 3)
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.site_seo, {"title": "Restorable title"})
+        self.assertEqual(self.tenant.site_draft_seo, draft_seo)
+        self.assertGreater(self.tenant.site_manifest_version, manifest_version)
+        restore_log = DeploymentLog.objects.get(tenant=self.tenant, status="site_restore")
+        self.assertIn("revision 1", restore_log.message)
+        self.assertIn("new revision 3", restore_log.message)
+        restored_snapshot = TenantSiteSnapshot.objects.get(
+            tenant=self.tenant,
+            content_revision=3,
+        )
+        self.assertEqual(restored_snapshot.created_by_id, user.pk)
 
     def test_invalid_react_stays_draft_and_cannot_replace_live_hero(self):
         token = self.tenant_token()
@@ -700,6 +917,9 @@ class TenantIsolationAPITests(TransactionTestCase):
     def test_team_job_postings_are_managed_and_only_open_roles_are_public(self):
         self.enable_modules("team_management")
         token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
         headers = {
             "HTTP_X_TENANT_KEY": self.tenant_key,
             "HTTP_AUTHORIZATION": f"Bearer {token}",
@@ -845,8 +1065,228 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()[0]["slug"], "private-consulting")
 
+    def test_law_public_profiles_and_practitioner_links_are_approved_only(self):
+        with tenant_context(self.tenant_key):
+            TeamMembers.objects.create(
+                title="Partner", slug="partner", name="Partner", status="published",
+                visibility="public", bio="Approved biography", credentials=["LLM"],
+                jurisdictions=["Nepal"], languages=["Nepali"],
+                email="private@example.com", availability={"internal": "never publish"},
+            )
+            TeamMembers.objects.create(
+                title="Draft lawyer", slug="draft-lawyer", name="Draft lawyer",
+                status="draft", visibility="private",
+            )
+            TeamMembers.objects.create(
+                title="Inactive lawyer", slug="inactive-lawyer", name="Inactive lawyer",
+                status="published", visibility="public", operational_status="inactive",
+            )
+            Services.objects.create(
+                title="Disputes", slug="disputes", name="Disputes",
+                status="published", visibility="public", scope=["Commercial disputes"],
+                process=["Initial review"],
+                related_practitioners=["partner", "draft-lawyer", "inactive-lawyer", "unknown"],
+            )
+        profiles = self.client.get("/api/v1/team-members/", HTTP_X_TENANT_KEY=self.tenant_key)
+        self.assertEqual(profiles.status_code, 200, profiles.data)
+        self.assertEqual([profile["slug"] for profile in profiles.json()], ["partner"])
+        self.assertEqual(profiles.json()[0]["credentials"], ["LLM"])
+        self.assertNotIn("email", profiles.json()[0])
+        self.assertNotIn("availability", profiles.json()[0])
+
+        services = self.client.get("/api/v1/services/", HTTP_X_TENANT_KEY=self.tenant_key)
+        self.assertEqual(services.status_code, 200, services.data)
+        self.assertEqual(services.json()[0]["related_practitioners"], ["partner"])
+        self.assertEqual(services.json()[0]["scope"], ["Commercial disputes"])
+        self.assertNotIn("capacity", services.json()[0])
+
+        self.assertEqual(
+            self.client.get("/api/v1/cases/", HTTP_X_TENANT_KEY=self.tenant_key).status_code,
+            404,
+        )
+
+    def test_practice_relation_rejects_nonexistent_or_malformed_practitioners(self):
+        with tenant_context(self.tenant_key):
+            for value in (["unknown"], ["partner", "partner"], [{"private": "data"}]):
+                serializer = ServicesSerializer(data={
+                    "title": "Disputes", "slug": "disputes", "name": "Disputes",
+                    "related_practitioners": value,
+                })
+                self.assertFalse(serializer.is_valid(), value)
+                self.assertIn("related_practitioners", serializer.errors)
+
+    def test_law_portrait_requires_canonical_cleared_image(self):
+        with tenant_context(self.tenant_key):
+            photo = MediaBlock.objects.create(
+                title="Partner portrait", file="media/partner.webp",
+                alt_text="Portrait of a partner", rights_status=MediaBlock.RIGHTS_CLEARED,
+                metadata={"kind": "image", "content_type": "image/webp"},
+            )
+            serializer = TeamMembersSerializer(data={
+                "title": "Partner", "slug": "partner", "name": "Partner",
+                "status": "published", "photo_media_id": str(photo.asset_id),
+                "photo": "https://untrusted.example/portrait.webp",
+            })
+            self.assertTrue(serializer.is_valid(), serializer.errors)
+            person = serializer.save()
+            self.assertEqual(person.photo, "")
+            self.assertEqual(str(person.photo_media.asset_id), str(photo.asset_id))
+            self.assertEqual(serializer.data["photo_media"]["kind"], "image")
+
+            photo.rights_status = MediaBlock.RIGHTS_RESTRICTED
+            photo.save(update_fields=["rights_status"])
+            person.refresh_from_db()
+            rejected = TeamMembersSerializer(person, data={"name": "Partner updated"}, partial=True)
+            self.assertFalse(rejected.is_valid())
+            self.assertIn("photo_media_id", rejected.errors)
+            TeamMembers.objects.create(
+                title="Draft partner", slug="draft-partner", name="Draft partner",
+                photo_media=photo,
+            )
+
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {self.tenant_token()}",
+        }
+        single = self.client.post(
+            "/api/v1/admin/team-members/draft-partner/actions/publish/",
+            format="json", **headers,
+        )
+        self.assertEqual(single.status_code, 400, single.data)
+        bulk = self.client.post(
+            "/api/v1/admin/team-members/bulk/",
+            {"action": "publish", "slugs": ["draft-partner"]},
+            format="json", **headers,
+        )
+        self.assertEqual(bulk.status_code, 400, bulk.data)
+        with tenant_context(self.tenant_key):
+            self.assertEqual(TeamMembers.objects.get(slug="draft-partner").status, "draft")
+
+    def test_clinic_clinicians_expose_only_approved_specialties_locations_and_images(self):
+        self.enable_modules("team_management", "location_management", "patient_records")
+        clinic_experience = {
+            "id": "clinic", "version": 1, "variant": "default", "settings": {"locale": "en"}
+        }
+        TenantSite.objects.filter(pk=self.tenant.pk).update(site_experience=clinic_experience)
+        self.tenant.site_experience = clinic_experience
+        with tenant_context(self.tenant_key):
+            approved_image = MediaBlock.objects.create(
+                title="Clinic building",
+                file="media/clinic-building.webp",
+                alt_text="Clinic entrance",
+                rights_status=MediaBlock.RIGHTS_CLEARED,
+                metadata={"kind": "image", "content_type": "image/webp"},
+            )
+            Locations.objects.create(
+                title="Central clinic",
+                slug="central-clinic",
+                name="Central Clinic",
+                address="1 Health Way",
+                phone="+977-1-555-0100",
+                directions="Beside the public library.",
+                parking_info="Accessible parking at the west entrance.",
+                opening_hours={"monday": "09:00-17:00"},
+                media=approved_image,
+                status=Locations.STATUS_PUBLISHED,
+                visibility=Locations.VISIBILITY_PUBLIC,
+                operational_status="active",
+            )
+            Locations.objects.create(
+                title="Private clinic draft",
+                slug="private-clinic-draft",
+                name="Private Clinic Draft",
+                address="Internal planning address",
+                status=Locations.STATUS_DRAFT,
+                visibility=Locations.VISIBILITY_PRIVATE,
+            )
+            Locations.objects.create(
+                title="Inactive clinic",
+                slug="inactive-clinic",
+                name="Inactive Clinic",
+                address="Temporarily unavailable",
+                operational_status="inactive",
+                status=Locations.STATUS_PUBLISHED,
+                visibility=Locations.VISIBILITY_PUBLIC,
+            )
+            clinician = TeamMembers.objects.create(
+                title="Cardiologist",
+                slug="dr-sample",
+                name="Dr. Sample",
+                role="Consultant physician",
+                bio="A clinician profile approved for the clinic website.",
+                credentials=["MD"],
+                specialties=["Cardiology", "Preventive care"],
+                languages=["English", "Nepali"],
+                clinic_location_slugs=["central-clinic", "private-clinic-draft"],
+                photo_media=approved_image,
+                email="internal@example.test",
+                phone="private direct line",
+                status=TeamMembers.STATUS_PUBLISHED,
+                visibility=TeamMembers.VISIBILITY_PUBLIC,
+            )
+            Services.objects.create(
+                title="Cardiology",
+                slug="cardiology",
+                name="Cardiology",
+                description="Heart and circulation consultations.",
+                preparation="Bring a current medication list if you have one.",
+                scope=["Heart and circulation consultations"],
+                related_practitioners=[clinician.slug],
+                media=approved_image,
+                status=Services.STATUS_PUBLISHED,
+                visibility=Services.VISIBILITY_PUBLIC,
+            )
+            resource_model("patient_records", "patients").objects.create(
+                title="Private patient", slug="private-patient", name="Private patient",
+                email="patient@example.test", medical_history="Private clinical history",
+            )
+            resource_model("patient_records", "treatments").objects.create(
+                title="Private treatment", slug="private-treatment", patient="Private patient",
+                treatment="Private treatment note", notes="Never expose this publicly.",
+            )
+
+        profiles = self.client.get("/api/v1/team-members/", HTTP_X_TENANT_KEY=self.tenant_key)
+        self.assertEqual(profiles.status_code, 200, profiles.data)
+        profile = profiles.json()[0]
+        self.assertEqual(profile["specialties"], ["Cardiology", "Preventive care"])
+        self.assertEqual([location["slug"] for location in profile["clinic_locations"]], ["central-clinic"])
+        self.assertEqual(profile["clinic_locations"][0]["media"]["id"], str(approved_image.asset_id))
+        self.assertEqual(profile["photo_media"]["id"], str(approved_image.asset_id))
+        self.assertNotIn("clinic_location_slugs", profile)
+        self.assertNotIn("email", profile)
+        self.assertNotIn("phone", profile)
+        self.assertNotIn("opening_hours", profile["clinic_locations"][0]["media"])
+
+        public_locations = self.client.get(
+            "/api/v1/locations/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(public_locations.status_code, 200, public_locations.data)
+        self.assertEqual(
+            [location["slug"] for location in public_locations.json()],
+            ["central-clinic"],
+        )
+
+        services = self.client.get("/api/v1/services/", HTTP_X_TENANT_KEY=self.tenant_key)
+        self.assertEqual(services.status_code, 200, services.data)
+        self.assertEqual(services.json()[0]["preparation"], "Bring a current medication list if you have one.")
+        self.assertEqual(services.json()[0]["media"]["id"], str(approved_image.asset_id))
+
+        for path in ("/api/v1/patients/", "/api/v1/treatments/"):
+            response = self.client.get(path, HTTP_X_TENANT_KEY=self.tenant_key)
+            self.assertEqual(response.status_code, 404)
+
+        from .resource_serializers import TeamMembersSerializer
+
+        with tenant_context(self.tenant_key):
+            invalid_location = TeamMembersSerializer(data={
+                "title": "Clinician", "slug": "dr-invalid", "name": "Dr. Invalid",
+                "clinic_location_slugs": ["another-tenant-location"],
+            })
+            self.assertFalse(invalid_location.is_valid())
+            self.assertIn("clinic_location_slugs", invalid_location.errors)
+
     def test_canonical_module_endpoints_are_stable_and_tenant_scoped(self):
-        self.assertEqual(len(CANONICAL_RESOURCE_PATHS), 65)
+        self.assertEqual(len(CANONICAL_RESOURCE_PATHS), 67)
         token = self.tenant_token()
 
         response = self.client.get(
@@ -1098,6 +1538,9 @@ class TenantIsolationAPITests(TransactionTestCase):
 
     def test_shared_record_context_keeps_tags_notes_and_activity_tenant_scoped(self):
         token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
         headers = {
             "HTTP_X_TENANT_KEY": self.tenant_key,
             "HTTP_AUTHORIZATION": f"Bearer {token}",
@@ -1367,6 +1810,49 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), [])
 
+    def test_public_resources_hide_inactive_items_and_unapproved_reviews(self):
+        self.enable_modules("product_catalog", "menu_management", "reviews")
+        with tenant_context(self.tenant_key):
+            products = resource_model("product_catalog", "products")
+            menu_items = resource_model("menu_management", "menu-items")
+            reviews = resource_model("reviews", "reviews")
+            for operational_status in ("active", "inactive"):
+                products.objects.create(
+                    title=f"{operational_status} product",
+                    slug=f"{operational_status}-product",
+                    name=f"{operational_status} product",
+                    status="published",
+                    visibility="public",
+                    operational_status=operational_status,
+                )
+                menu_items.objects.create(
+                    title=f"{operational_status} dish",
+                    slug=f"{operational_status}-dish",
+                    name=f"{operational_status} dish",
+                    status="published",
+                    visibility="public",
+                    operational_status=operational_status,
+                )
+            for operational_status in ("approved", "pending", "rejected"):
+                reviews.objects.create(
+                    title=f"{operational_status} review",
+                    slug=f"{operational_status}-review",
+                    author="Test visitor",
+                    rating=4,
+                    comment="Testimonial with an explicit review state.",
+                    status="published",
+                    visibility="public",
+                    operational_status=operational_status,
+                )
+        for path, expected in (
+            ("/api/v1/products/", ["active-product"]),
+            ("/api/v1/menu-items/", ["active-dish"]),
+            ("/api/v1/reviews/", ["approved-review"]),
+        ):
+            response = self.client.get(path, HTTP_X_TENANT_KEY=self.tenant_key)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual([item["slug"] for item in response.json()], expected)
+
     def test_shared_content_cache_separates_public_and_admin_responses(self):
         public_response = self.client.get(
             "/api/v1/pages/", HTTP_X_TENANT_KEY=self.tenant_key
@@ -1407,6 +1893,26 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()[0]["visibility"], "private")
         self.assertEqual(response.json()[0]["status"], "draft")
+
+    def test_public_submissions_start_in_their_initial_workflow_state(self):
+        self.enable_modules("contact_management", "reviews", "booking", "admissions")
+        for module, resource, path, payload, expected_state in (
+            ("contact_management", "inquiries", "/api/v1/inquiries/", {"name": "Visitor"}, "new"),
+            ("reviews", "reviews", "/api/v1/reviews/", {"author": "Visitor"}, "pending"),
+            ("booking", "appointments", "/api/v1/appointments/", {"customer": "Visitor"}, "requested"),
+            ("admissions", "applications", "/api/v1/applications/", {"applicant": "Visitor"}, "submitted"),
+        ):
+            response = self.client.post(
+                path, payload, format="json", HTTP_X_TENANT_KEY=self.tenant_key
+            )
+            self.assertEqual(response.status_code, 201, response.content)
+            with tenant_context(self.tenant_key):
+                submission = resource_model(module, resource).objects.get(
+                    pk=response.json()["id"]
+                )
+                self.assertEqual(submission.operational_status, expected_state)
+                self.assertEqual(submission.status, "draft")
+                self.assertEqual(submission.visibility, "private")
 
     def test_public_order_is_ready_for_admin_fulfillment(self):
         self.enable_modules("orders")
@@ -1725,6 +2231,341 @@ class TenantIsolationAPITests(TransactionTestCase):
                 resource_model("contact_management", "inquiries").objects.exists()
             )
 
+    def test_school_public_application_is_stored_privately_for_tenant_staff(self):
+        from .module_api import module_api_payload
+
+        self.enable_modules("admissions")
+        school_experience = {
+            "id": "school", "version": 1, "variant": "default", "settings": {"locale": "en"}
+        }
+        TenantSite.objects.filter(pk=self.tenant.pk).update(site_experience=school_experience)
+        today = timezone.localdate()
+        with tenant_context(self.tenant_key):
+            programs = resource_model("admissions", "programs")
+            for slug, title, start, end in (
+                ("primary-school", "Primary School", today - timedelta(days=1), today + timedelta(days=30)),
+                ("future-programme", "Future Programme", today + timedelta(days=5), today + timedelta(days=35)),
+                ("unscheduled-programme", "Unscheduled Programme", None, None),
+                ("closed-programme", "Closed Programme", today - timedelta(days=30), today - timedelta(days=1)),
+            ):
+                programs.objects.create(
+                    title=title,
+                    name=title,
+                    slug=slug,
+                    status=programs.STATUS_PUBLISHED,
+                    visibility=programs.VISIBILITY_PUBLIC,
+                    application_start=start,
+                    application_end=end,
+                )
+        resource = next(
+            item for item in module_api_payload(
+                "admissions", public=True, tenant=self.tenant
+            )["resources"] if item["key"] == "applications"
+        )
+        self.assertEqual(
+            resource["public_create_fields"],
+            ["applicant", "email", "notes", "program"],
+        )
+        self.assertEqual(
+            {field["key"] for field in resource["fields"]},
+            {"applicant", "program", "email", "notes"},
+        )
+
+        base_application = {
+            "applicant": "Prospective student",
+            "email": "family@example.test",
+            "notes": "Please share the next intake details.",
+        }
+        for unavailable_program in ("Future Programme", "Unscheduled Programme", "Closed Programme"):
+            rejected_intake = self.client.post(
+                "/api/v1/applications/",
+                {**base_application, "program": unavailable_program},
+                format="json",
+                HTTP_X_TENANT_KEY=self.tenant_key,
+            )
+            self.assertEqual(rejected_intake.status_code, 400, rejected_intake.data)
+            self.assertIn("program", rejected_intake.data)
+        missing_program = self.client.post(
+            "/api/v1/applications/",
+            base_application,
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(missing_program.status_code, 400)
+        self.assertIn("program", missing_program.data)
+
+        submitted = self.client.post(
+            "/api/v1/applications/",
+            {**base_application, "program": "Primary School"},
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(submitted.status_code, 201, submitted.data)
+        self.tenant.refresh_from_db(using="default")
+        self.assertEqual(self.tenant.site_experience, school_experience)
+        with tenant_context(self.tenant_key):
+            application = resource_model("admissions", "applications").objects.get()
+            self.assertEqual(application.applicant, "Prospective student")
+            self.assertEqual(application.program, "Primary School")
+            self.assertEqual(application.email, "family@example.test")
+            self.assertEqual(application.visibility, application.VISIBILITY_PRIVATE)
+            self.assertNotEqual(application.status, application.STATUS_PUBLISHED)
+
+        # The public contract is create-only: visitors cannot enumerate the
+        # admissions inbox or retrieve private applicant details.
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/applications/", HTTP_X_TENANT_KEY=self.tenant_key
+            ).status_code,
+            405,
+        )
+        rejected = self.client.post(
+            "/api/v1/applications/",
+            {"applicant": "Injected", "assigned_to": "attacker@example.test"},
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(rejected.status_code, 400)
+        with tenant_context(self.tenant_key):
+            self.assertEqual(resource_model("admissions", "applications").objects.count(), 1)
+
+    def test_school_contact_inquiry_is_create_only_and_keeps_private_fields_private(self):
+        from .module_api import module_api_payload
+
+        self.enable_modules("contact_management")
+        resource = next(
+            item for item in module_api_payload(
+                "contact_management", public=True, tenant=self.tenant
+            )["resources"] if item["key"] == "inquiries"
+        )
+        self.assertEqual(
+            resource["public_create_fields"],
+            ["email", "message", "name", "phone", "reference_image", "source"],
+        )
+        self.assertNotIn("consent", resource["public_create_fields"])
+
+        submitted = self.client.post(
+            "/api/v1/inquiries/",
+            {
+                "name": "Prospective family",
+                "email": "family@example.test",
+                "message": "Please share admissions dates.",
+                "source": "website",
+            },
+            format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(submitted.status_code, 201, submitted.data)
+        with tenant_context(self.tenant_key):
+            inquiry = resource_model("contact_management", "inquiries").objects.get()
+            self.assertEqual(inquiry.name, "Prospective family")
+            self.assertEqual(inquiry.source, "website")
+            self.assertEqual(inquiry.visibility, inquiry.VISIBILITY_PRIVATE)
+            self.assertNotEqual(inquiry.status, inquiry.STATUS_PUBLISHED)
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/inquiries/", HTTP_X_TENANT_KEY=self.tenant_key
+            ).status_code,
+            405,
+        )
+
+    def test_law_consultation_requires_consent_and_remains_private(self):
+        from .module_api import module_api_payload
+
+        self.enable_modules("contact_management")
+        # Law is deliberately unreleased; exercise its isolated contract without
+        # making it selectable or publishing it for a real tenant.
+        self.tenant.site_experience = {
+            "id": "law_firm", "version": 1, "variant": "default", "settings": {"locale": "en"}
+        }
+        TenantSite.objects.filter(pk=self.tenant.pk).update(
+            site_experience=self.tenant.site_experience
+        )
+        resource = next(
+            item for item in module_api_payload(
+                "contact_management", public=True, tenant=self.tenant
+            )["resources"] if item["key"] == "inquiries"
+        )
+        self.assertIn("consent", resource["public_create_fields"])
+        self.assertTrue(next(field for field in resource["fields"] if field["key"] == "consent")["required"])
+
+        payload = {"name": "Prospective client", "email": "person@example.com", "message": "Please contact me."}
+        rejected = self.client.post(
+            "/api/v1/inquiries/", payload, format="json", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("consent", rejected.json())
+        accepted = self.client.post(
+            "/api/v1/inquiries/", {**payload, "consent": True}, format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.json())
+        self.assertNotIn("consent", accepted.json())
+        self.assertNotIn("consent_at", accepted.json())
+        with tenant_context(self.tenant_key):
+            inquiry = resource_model("contact_management", "inquiries").objects.get()
+            self.assertIsNotNone(inquiry.consent_at)
+            self.assertEqual(inquiry.visibility, inquiry.VISIBILITY_PRIVATE)
+            self.assertEqual(inquiry.status, inquiry.STATUS_DRAFT)
+        self.assertEqual(self.client.get(
+            "/api/v1/inquiries/", HTTP_X_TENANT_KEY=self.tenant_key
+        ).status_code, 405)
+
+    def test_unreleased_law_draft_previews_but_cannot_publish(self):
+        self.enable_modules("contact_management")
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        domain = "test-tenant.demo.yourcms.test"
+        TenantDomain.objects.create(
+            tenant=self.tenant, hostname=domain,
+            kind=TenantDomain.DEMO, is_verified=True,
+        )
+        draft = {"id": "law_firm", "version": 1, "variant": "default", "settings": {"locale": "en"}}
+        saved = self.client.patch(
+            "/api/v1/admin/site-builder/", {"site_experience": draft},
+            format="json", **headers,
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertFalse(saved.data["site_publish_diagnostics"]["ready"])
+        self.assertTrue(any(
+            item["field"] == "site_experience"
+            for item in saved.data["site_publish_diagnostics"]["blockers"]
+        ))
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.site_experience["id"], "legacy")
+        self.assertEqual(self.tenant.site_draft_experience["id"], "law_firm")
+
+        preview = self.client.post(
+            "/api/v1/admin/site-builder/", {"action": "preview"},
+            format="json", **headers,
+        )
+        self.assertEqual(preview.status_code, 200, preview.data)
+        preview_token = preview.data["preview_url"].split("?preview=", 1)[1]
+        preview_manifest = self.client.get(
+            "/api/v1/public/site-manifest/",
+            {"hostname": domain, "preview": preview_token},
+        )
+        self.assertEqual(preview_manifest.status_code, 200, preview_manifest.data)
+        self.assertEqual(preview_manifest.data["experience"]["id"], "law_firm")
+        preview_inquiry = next(
+            resource for module in preview_manifest.data["modules"]
+            if module["key"] == "contact_management"
+            for resource in module["resources"] if resource["key"] == "inquiries"
+        )
+        self.assertIn("consent", preview_inquiry["public_create_fields"])
+        inquiry_payload = {"name": "Preview visitor", "email": "visitor@example.com", "message": "Please call me."}
+        denied_request = self.client.post(
+            "/api/v1/inquiries/", inquiry_payload, format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key, HTTP_X_SITE_PREVIEW=preview_token,
+        )
+        self.assertEqual(denied_request.status_code, 400)
+        self.assertIn("consent", denied_request.data)
+        bad_preview_request = self.client.post(
+            "/api/v1/inquiries/", {**inquiry_payload, "consent": True}, format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key, HTTP_X_SITE_PREVIEW="invalid",
+        )
+        self.assertEqual(bad_preview_request.status_code, 400)
+        self.assertIn("preview", bad_preview_request.data)
+        wrong_tenant_token = signing.dumps({"tenant_key": "another-tenant"}, salt="site-preview")
+        wrong_tenant_request = self.client.post(
+            "/api/v1/inquiries/", {**inquiry_payload, "consent": True}, format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key, HTTP_X_SITE_PREVIEW=wrong_tenant_token,
+        )
+        self.assertEqual(wrong_tenant_request.status_code, 400)
+        self.assertIn("preview", wrong_tenant_request.data)
+        accepted_request = self.client.post(
+            "/api/v1/inquiries/", {**inquiry_payload, "consent": True}, format="json",
+            HTTP_X_TENANT_KEY=self.tenant_key, HTTP_X_SITE_PREVIEW=preview_token,
+        )
+        self.assertEqual(accepted_request.status_code, 201, accepted_request.data)
+        with tenant_context(self.tenant_key):
+            inquiry = resource_model("contact_management", "inquiries").objects.get()
+            self.assertEqual(inquiry.visibility, inquiry.VISIBILITY_PRIVATE)
+            self.assertIsNotNone(inquiry.consent_at)
+
+        live_manifest = self.client.get(
+            "/api/v1/public/site-manifest/", {"hostname": domain}
+        )
+        self.assertEqual(live_manifest.status_code, 200, live_manifest.data)
+        self.assertEqual(live_manifest.data["experience"]["id"], "legacy")
+        live_inquiry = next(
+            resource for module in live_manifest.data["modules"]
+            if module["key"] == "contact_management"
+            for resource in module["resources"] if resource["key"] == "inquiries"
+        )
+        self.assertNotIn("consent", live_inquiry["public_create_fields"])
+
+        published = self.client.post(
+            "/api/v1/admin/site-builder/", {"action": "publish"},
+            format="json", **headers,
+        )
+        self.assertEqual(published.status_code, 400)
+        self.assertIn("site_experience", published.data)
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.site_experience["id"], "legacy")
+        self.assertFalse(TenantSiteSnapshot.objects.filter(tenant=self.tenant).exists())
+
+    def test_existing_live_school_renders_but_cannot_activate_another_unreleased_type(self):
+        school = {
+            "id": "school",
+            "version": 1,
+            "variant": "default",
+            "settings": {"locale": "en"},
+        }
+        TenantSite.objects.filter(pk=self.tenant.pk).update(
+            site_experience=school,
+            site_draft_experience=school,
+        )
+        self.tenant.refresh_from_db()
+        # Saving unrelated tenant state must not break a previously-live,
+        # now-unreleased experience.
+        self.tenant.save(using="default", update_fields=["updated_at"])
+        domain = "test-tenant.demo.yourcms.test"
+        TenantDomain.objects.create(
+            tenant=self.tenant,
+            hostname=domain,
+            kind=TenantDomain.DEMO,
+            is_verified=True,
+        )
+        manifest = self.client.get(
+            "/api/v1/public/site-manifest/", {"hostname": domain}
+        )
+        self.assertEqual(manifest.status_code, 200, manifest.data)
+        self.assertEqual(manifest.data["experience"]["id"], "school")
+
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        prepared = self.client.patch(
+            "/api/v1/admin/site-builder/",
+            {"site_experience": {"id": "law_firm"}},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(prepared.status_code, 200, prepared.data)
+        self.assertFalse(prepared.data["site_publish_diagnostics"]["ready"])
+        rejected = self.client.post(
+            "/api/v1/admin/site-builder/",
+            {"action": "publish"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("site_experience", rejected.data)
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.site_experience["id"], "school")
+
     def test_public_inquiry_accepts_reference_image_for_admin(self):
         image = SimpleUploadedFile(
             "cake-reference.gif",
@@ -1806,6 +2647,662 @@ class TenantIsolationAPITests(TransactionTestCase):
         response = self.client.get("/api/v1/pages/", HTTP_X_TENANT_KEY=self.tenant_key)
         self.assertEqual(response.status_code, 200)
         self.assertEqual([page["slug"] for page in response.json()], ["published"])
+
+    def test_programme_contract_stores_ordered_curriculum_and_limits_public_fields(self):
+        self.enable_modules("admissions", "media_library")
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (128, 96), color="#174a73").save(image_bytes, "WEBP")
+        with tenant_context(self.tenant_key):
+            image_serializer = MediaBlockSerializer(
+                data={
+                    "title": "Technical learning workshop",
+                    "alt_text": "Students working together at a workshop bench",
+                    "file": SimpleUploadedFile(
+                        "technical-workshop.webp",
+                        image_bytes.getvalue(),
+                        content_type="image/webp",
+                    ),
+                    "rights_status": MediaBlock.RIGHTS_CLEARED,
+                    "credit": "Everest Valley School archive",
+                    "copyright_owner": "Everest Valley School",
+                }
+            )
+            self.assertTrue(image_serializer.is_valid(), image_serializer.errors)
+            image = image_serializer.save()
+
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        created = self.client.post(
+            "/api/v1/admin/programs/",
+            {
+                "slug": "pre-diploma-electrical",
+                "name": "Pre-diploma Electrical Engineering",
+                "title": "Pre-diploma Electrical Engineering",
+                "description": "A practical foundation in electrical systems.",
+                "programme_type": "pre_diploma",
+                "locale": "en",
+                "award": "Pre-diploma certificate",
+                "duration_months": 24,
+                "requirements": "Completion of lower secondary education.",
+                "competencies": ["Safe tool use", "Basic circuit design"],
+                "application_start": "2026-04-01",
+                "application_end": "2026-06-30",
+                "featured_media_id": str(image.asset_id),
+                "curriculum_stages": [
+                    {
+                        "title": "Year 1 — Semester 1",
+                        "year_number": 1,
+                        "semester_number": 1,
+                        "subjects": [
+                            {
+                                "code": "EL-101",
+                                "title": "Electrical fundamentals",
+                                "theory_hours": 60,
+                                "practical_hours": 45,
+                                "maximum_marks": "100.00",
+                                "pass_marks": "40.00",
+                            },
+                            {
+                                "code": "MA-101",
+                                "title": "Applied mathematics",
+                                "theory_hours": 60,
+                                "practical_hours": 0,
+                                "maximum_marks": "100.00",
+                                "pass_marks": "40.00",
+                            },
+                        ],
+                    },
+                    {
+                        "title": "Year 1 — Semester 2",
+                        "year_number": 1,
+                        "semester_number": 2,
+                        "subjects": [
+                            {
+                                "code": "EL-102",
+                                "title": "Workshop practice",
+                                "theory_hours": 30,
+                                "practical_hours": 90,
+                                "maximum_marks": "100.00",
+                                "pass_marks": "40.00",
+                            }
+                        ],
+                    },
+                ],
+                "capacity": 24,
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(str(created.data["featured_media_id"]), str(image.asset_id))
+        self.assertEqual(created.data["featured_media"]["kind"], "image")
+        self.assertEqual(created.data["featured_media"]["alt"], "Students working together at a workshop bench")
+        self.assertTrue(
+            any(
+                "/programs/pre-diploma-electrical" in location
+                for location in media_usage(self.tenant, image.asset_id)
+            )
+        )
+        self.assertEqual(
+            [stage["display_order"] for stage in created.data["curriculum_stages"]],
+            [0, 1],
+        )
+        self.assertEqual(
+            [subject["title"] for subject in created.data["curriculum_stages"][0]["subjects"]],
+            ["Electrical fundamentals", "Applied mathematics"],
+        )
+
+        school_stage = self.client.post(
+            "/api/v1/admin/programs/",
+            {
+                "slug": "primary-school-ne",
+                "name": "प्राथमिक विद्यालय",
+                "title": "प्राथमिक विद्यालय",
+                "description": "कक्षा १ देखि ५ सम्मको प्राथमिक शिक्षा।",
+                "programme_type": "school_stage",
+                "locale": "ne",
+                "award": "Primary school pathway",
+                "requirements": "परिवारसँग प्रवेशसम्बन्धी छलफल।",
+                "competencies": ["पढाइको आधार", "सहकार्य"],
+                "status": "published",
+                "curriculum_stages": [
+                    {
+                        "title": "कक्षा १",
+                        "year_number": 1,
+                        "subjects": [
+                            {
+                                "code": "NEP-1",
+                                "title": "नेपाली",
+                                "theory_hours": 80,
+                                "practical_hours": 10,
+                            }
+                        ],
+                    }
+                ],
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(school_stage.status_code, 201, school_stage.data)
+        self.assertEqual(school_stage.data["locale"], "ne")
+        self.assertEqual(school_stage.data["curriculum_stages"][0]["title"], "कक्षा १")
+
+        original_stages = created.data["curriculum_stages"]
+        reordered_stages = [
+            {
+                "id": stage["id"],
+                "title": stage["title"],
+                "year_number": stage["year_number"],
+                "semester_number": stage["semester_number"],
+                "subjects": [
+                    {key: value for key, value in reversed_subject.items() if key != "display_order"}
+                    for reversed_subject in reversed(stage["subjects"])
+                ],
+            }
+            for stage in reversed(original_stages)
+        ]
+        reordered = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {"curriculum_stages": reordered_stages},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(reordered.status_code, 200, reordered.data)
+        self.assertEqual(
+            [stage["title"] for stage in reordered.data["curriculum_stages"]],
+            ["Year 1 — Semester 2", "Year 1 — Semester 1"],
+        )
+        self.assertEqual(
+            [subject["title"] for subject in reordered.data["curriculum_stages"][1]["subjects"]],
+            ["Applied mathematics", "Electrical fundamentals"],
+        )
+
+        sem_two_stage, sem_one_stage = reordered.data["curriculum_stages"]
+        workshop_subject = sem_two_stage["subjects"][0]
+        partial_invalid_marks = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {
+                "curriculum_stages": [
+                    {
+                        "id": sem_two_stage["id"],
+                        "subjects": [
+                            {
+                                "id": workshop_subject["id"],
+                                "pass_marks": "101.00",
+                            }
+                        ],
+                    },
+                    {"id": sem_one_stage["id"]},
+                ]
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(partial_invalid_marks.status_code, 400)
+        self.assertIn("Pass marks cannot exceed maximum marks", str(partial_invalid_marks.data))
+
+        partial_update = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {
+                "curriculum_stages": [
+                    {
+                        "id": sem_two_stage["id"],
+                        "subjects": [
+                            {
+                                "id": workshop_subject["id"],
+                                "pass_marks": "45.00",
+                            }
+                        ],
+                    },
+                    {
+                        "id": sem_one_stage["id"],
+                        "semester_number": 3,
+                    },
+                ]
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(partial_update.status_code, 200, partial_update.data)
+        self.assertEqual(
+            partial_update.data["curriculum_stages"][0]["subjects"][0]["pass_marks"],
+            "45.00",
+        )
+        self.assertEqual(
+            partial_update.data["curriculum_stages"][1]["year_number"], 1
+        )
+        self.assertEqual(
+            partial_update.data["curriculum_stages"][1]["semester_number"], 3
+        )
+        self.assertEqual(
+            len(partial_update.data["curriculum_stages"][1]["subjects"]), 2
+        )
+
+        invalid_marks = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {
+                "curriculum_stages": [
+                    {
+                        "title": "Year 1 — Semester 1",
+                        "year_number": 1,
+                        "semester_number": 1,
+                        "subjects": [
+                            {
+                                "title": "Invalid marks",
+                                "maximum_marks": "50.00",
+                                "pass_marks": "60.00",
+                            }
+                        ],
+                    }
+                ]
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(invalid_marks.status_code, 400)
+        self.assertIn("pass_marks", str(invalid_marks.data))
+
+        other_program_stage = school_stage.data["curriculum_stages"][0]
+        foreign_stage = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {"curriculum_stages": [other_program_stage]},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(foreign_stage.status_code, 400)
+        self.assertIn("stage ID must belong", str(foreign_stage.data))
+
+        inactive_program = self.client.post(
+            "/api/v1/admin/programs/",
+            {
+                "slug": "inactive-programme",
+                "name": "Inactive programme",
+                "title": "Inactive programme",
+                "programme_type": "other",
+                "status": "published",
+                "operational_status": "inactive",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(inactive_program.status_code, 201, inactive_program.data)
+
+        public_url = "/api/v1/programs/pre-diploma-electrical/"
+        self.assertEqual(
+            self.client.get(public_url, HTTP_X_TENANT_KEY=self.tenant_key).status_code,
+            404,
+        )
+
+        unchanged = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {"requirements": "Completion of lower secondary education or equivalent."},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(unchanged.status_code, 200, unchanged.data)
+        self.assertEqual(len(unchanged.data["curriculum_stages"]), 2)
+
+        bad_dates = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {"application_start": "2026-07-01"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(bad_dates.status_code, 400)
+        self.assertIn("application_end", bad_dates.data)
+
+        bad_locale = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {"locale": "English"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(bad_locale.status_code, 400)
+
+        bad_media = self.client.patch(
+            "/api/v1/admin/programs/pre-diploma-electrical/",
+            {"featured_media_id": "not-a-tenant-asset"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(bad_media.status_code, 400)
+
+        publish_headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+        with tenant_context(self.tenant_key):
+            image.rights_status = MediaBlock.RIGHTS_RESTRICTED
+            image.save(update_fields=["rights_status", "updated_at"])
+        blocked = self.client.post(
+            "/api/v1/admin/programs/pre-diploma-electrical/actions/publish/",
+            **publish_headers,
+        )
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn("rights-restricted", str(blocked.data))
+        with tenant_context(self.tenant_key):
+            image.rights_status = MediaBlock.RIGHTS_CLEARED
+            image.save(update_fields=["rights_status", "updated_at"])
+        published = self.client.post(
+            "/api/v1/admin/programs/pre-diploma-electrical/actions/publish/",
+            **publish_headers,
+        )
+        self.assertEqual(published.status_code, 200, published.data)
+        public = self.client.get(public_url, HTTP_X_TENANT_KEY=self.tenant_key)
+        self.assertEqual(public.status_code, 200, public.data)
+        self.assertEqual(public.data["programme_type"], "pre_diploma")
+        self.assertEqual(len(public.data["curriculum_stages"]), 2)
+        self.assertNotIn("capacity", public.data)
+        self.assertNotIn("status", public.data)
+        self.assertNotIn("visibility", public.data)
+        self.assertNotIn("curriculum", public.data)
+        public_programmes = self.client.get(
+            "/api/v1/programs/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(public_programmes.status_code, 200, public_programmes.data)
+        self.assertEqual(
+            {programme["slug"] for programme in public_programmes.data},
+            {"pre-diploma-electrical", "primary-school-ne"},
+        )
+        with tenant_context(self.tenant_key):
+            image.rights_status = MediaBlock.RIGHTS_RESTRICTED
+            image.save(update_fields=["rights_status", "updated_at"])
+        restricted_republish = self.client.post(
+            "/api/v1/admin/programs/pre-diploma-electrical/actions/publish/",
+            **publish_headers,
+        )
+        self.assertEqual(restricted_republish.status_code, 400)
+        restricted_public = self.client.get(
+            public_url,
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(restricted_public.status_code, 200)
+        self.assertIsNone(restricted_public.data["featured_media"])
+        self.assertIsNone(restricted_public.data["featured_media_id"])
+
+    def test_school_notices_and_publications_are_time_and_media_safe(self):
+        self.enable_modules("blog", "document_management", "media_library")
+        token = self.tenant_token()
+        user = CustomUser.objects.get(email="super_admin@example.com")
+        user.is_staff = True
+        user.save(update_fields=["is_staff"])
+        headers = {
+            "HTTP_X_TENANT_KEY": self.tenant_key,
+            "HTTP_AUTHORIZATION": f"Bearer {token}",
+        }
+
+        def create_pdf(title, filename, rights_status):
+            with tenant_context(self.tenant_key):
+                serializer = MediaBlockSerializer(
+                    data={
+                        "title": title,
+                        "file": SimpleUploadedFile(
+                            filename,
+                            b"%PDF-1.7\nSynthetic school publication\n%%EOF",
+                            content_type="application/pdf",
+                        ),
+                        "rights_status": rights_status,
+                        "credit": "Everest Valley School",
+                        "copyright_owner": "Everest Valley School",
+                    }
+                )
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+                return serializer.save()
+
+        def create_image():
+            image_bytes = io.BytesIO()
+            Image.new("RGB", (96, 64), color="#174a73").save(image_bytes, "WEBP")
+            with tenant_context(self.tenant_key):
+                serializer = MediaBlockSerializer(
+                    data={
+                        "title": "Approved campus image",
+                        "file": SimpleUploadedFile(
+                            "approved-campus-image.webp",
+                            image_bytes.getvalue(),
+                            content_type="image/webp",
+                        ),
+                        "rights_status": MediaBlock.RIGHTS_CLEARED,
+                    }
+                )
+                self.assertTrue(serializer.is_valid(), serializer.errors)
+                return serializer.save()
+
+        approved_pdf = create_pdf(
+            "Admissions prospectus", "admissions-prospectus.pdf", MediaBlock.RIGHTS_CLEARED
+        )
+        approved_image = create_image()
+        unapproved_pdf = create_pdf(
+            "Unapproved exam results", "exam-results.pdf", MediaBlock.RIGHTS_UNKNOWN
+        )
+        future_expiry = (timezone.localdate() + timedelta(days=30)).isoformat()
+        notice = self.client.post(
+            "/api/v1/admin/notices/",
+            {
+                "slug": "open-day-announcement",
+                "title": "Open day announcement",
+                "category": "admissions",
+                "locale": "en",
+                "summary": "Families may visit the campus on the scheduled open day.",
+                "body": "Meet the admissions team and see the learning spaces.",
+                "expires_at": future_expiry,
+                "is_pinned": True,
+                "pin_order": 1,
+                "attachment_media_ids": [str(approved_pdf.asset_id)],
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(notice.status_code, 201, notice.data)
+        self.assertEqual(notice.data["attachments"][0]["kind"], "document")
+
+        cross_tenant_attachment = self.client.post(
+            "/api/v1/admin/notices/",
+            {
+                "slug": "foreign-asset-notice",
+                "title": "Foreign asset notice",
+                "attachment_media_ids": ["11111111-1111-4111-8111-111111111111"],
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(cross_tenant_attachment.status_code, 400)
+        self.assertIn("this tenant's library", str(cross_tenant_attachment.data))
+
+        private_notice = self.client.post(
+            "/api/v1/admin/notices/",
+            {
+                "slug": "internal-exam-results",
+                "title": "Internal exam results",
+                "category": "results",
+                "locale": "en",
+                "summary": "Private staff-only results notice.",
+                "body": "These results must never be published to the public site.",
+                "attachment_media_ids": [str(unapproved_pdf.asset_id)],
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(private_notice.status_code, 201, private_notice.data)
+        blocked_notice = self.client.post(
+            "/api/v1/admin/notices/internal-exam-results/actions/publish/",
+            **headers,
+        )
+        self.assertEqual(blocked_notice.status_code, 400)
+        self.assertIn("cleared media permission", str(blocked_notice.data))
+
+        notice_published = self.client.post(
+            "/api/v1/admin/notices/open-day-announcement/actions/publish/",
+            **headers,
+        )
+        self.assertEqual(notice_published.status_code, 200, notice_published.data)
+        public_notices = self.client.get(
+            "/api/v1/notices/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(public_notices.status_code, 200)
+        self.assertIn("max-age=0", public_notices["Cache-Control"])
+        self.assertNotIn("stale-while-revalidate", public_notices["Cache-Control"])
+        self.assertEqual([row["slug"] for row in public_notices.data], ["open-day-announcement"])
+        attachment = public_notices.data[0]["attachments"][0]
+        self.assertEqual(attachment["id"], str(approved_pdf.asset_id))
+        self.assertEqual(attachment["kind"], "document")
+        self.assertNotIn("rights_status", attachment)
+        self.assertNotIn("copyright_owner", attachment)
+        self.assertNotIn("access_level", public_notices.data[0])
+
+        with tenant_context(self.tenant_key):
+            MediaBlock.objects.filter(pk=approved_pdf.pk).update(
+                rights_status=MediaBlock.RIGHTS_RESTRICTED
+            )
+        restricted_notice = self.client.get(
+            "/api/v1/notices/open-day-announcement/",
+            HTTP_X_TENANT_KEY=self.tenant_key,
+        )
+        self.assertEqual(restricted_notice.status_code, 200)
+        self.assertEqual(restricted_notice.data["attachments"], [])
+        with tenant_context(self.tenant_key):
+            MediaBlock.objects.filter(pk=approved_pdf.pk).update(
+                rights_status=MediaBlock.RIGHTS_CLEARED
+            )
+
+        with tenant_context(self.tenant_key):
+            notice_model = resource_model("blog", "notices")
+            notice_model.objects.filter(slug="open-day-announcement").update(
+                expires_at=timezone.localdate() - timedelta(days=1)
+            )
+        expired_notices = self.client.get(
+            "/api/v1/notices/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(expired_notices.data, [])
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/notices/open-day-announcement/",
+                HTTP_X_TENANT_KEY=self.tenant_key,
+            ).status_code,
+            404,
+        )
+
+        publication = self.client.post(
+            "/api/v1/admin/publications/",
+            {
+                "slug": "admissions-prospectus-2026",
+                "title": "Admissions prospectus 2026",
+                "category": "admissions",
+                "locale": "en",
+                "description": "A practical guide for families considering enrolment.",
+                "expires_at": future_expiry,
+                "file_media_id": str(approved_pdf.asset_id),
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(publication.status_code, 201, publication.data)
+        published_file = self.client.post(
+            "/api/v1/admin/publications/admissions-prospectus-2026/actions/publish/",
+            **headers,
+        )
+        self.assertEqual(published_file.status_code, 200, published_file.data)
+        public_publications = self.client.get(
+            "/api/v1/publications/", HTTP_X_TENANT_KEY=self.tenant_key
+        )
+        self.assertEqual(public_publications.status_code, 200)
+        self.assertIn("s-maxage=0", public_publications["Cache-Control"])
+        self.assertEqual(
+            [row["slug"] for row in public_publications.data],
+            ["admissions-prospectus-2026"],
+        )
+        public_file = public_publications.data[0]["file_media"]
+        self.assertEqual(public_file["id"], str(approved_pdf.asset_id))
+        self.assertEqual(public_file["mime_type"], "application/pdf")
+        self.assertTrue(public_file["url"])
+        self.assertNotIn("access_level", public_publications.data[0])
+        self.assertNotIn("file", public_publications.data[0])
+
+        with tenant_context(self.tenant_key):
+            publication_model = resource_model(
+                "document_management", "publications"
+            )
+            publication_model.objects.filter(
+                slug="admissions-prospectus-2026"
+            ).update(expires_at=timezone.localdate() - timedelta(days=1))
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/publications/", HTTP_X_TENANT_KEY=self.tenant_key
+            ).data,
+            [],
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/publications/admissions-prospectus-2026/",
+                HTTP_X_TENANT_KEY=self.tenant_key,
+            ).status_code,
+            404,
+        )
+        with tenant_context(self.tenant_key):
+            publication_model.objects.filter(
+                slug="admissions-prospectus-2026"
+            ).update(expires_at=timezone.localdate() + timedelta(days=30))
+
+        unapproved_publication = self.client.post(
+            "/api/v1/admin/publications/",
+            {
+                "slug": "unapproved-publication",
+                "title": "Unapproved publication",
+                "file_media_id": str(unapproved_pdf.asset_id),
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(unapproved_publication.status_code, 201, unapproved_publication.data)
+        denied_publication = self.client.post(
+            "/api/v1/admin/publications/unapproved-publication/actions/publish/",
+            **headers,
+        )
+        self.assertEqual(denied_publication.status_code, 400)
+        self.assertIn("cleared media permission", str(denied_publication.data))
+
+        wrong_kind = self.client.post(
+            "/api/v1/admin/publications/",
+            {
+                "slug": "invalid-image-download",
+                "title": "Invalid image download",
+                "file_media_id": str(approved_image.asset_id),
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(wrong_kind.status_code, 400)
+
+        with tenant_context(self.tenant_key):
+            Documents = resource_model("document_management", "documents")
+            Documents.objects.create(
+                slug="internal-document-marked-public",
+                title="Internal document",
+                name="Internal document",
+                status=Documents.STATUS_PUBLISHED,
+                visibility=Documents.VISIBILITY_PUBLIC,
+                access_level="public",
+            )
+        self.assertEqual(
+            self.client.get(
+                "/api/v1/documents/internal-document-marked-public/",
+                HTTP_X_TENANT_KEY=self.tenant_key,
+            ).status_code,
+            404,
+        )
+
+        with tenant_context(self.tenant_key):
+            self.assertTrue(
+                any(
+                    "/publications/admissions-prospectus-2026" in location
+                    for location in media_usage(self.tenant, approved_pdf.asset_id)
+                )
+            )
 
     @override_settings(PUBLIC_API_URL="https://api.example.test")
     def test_posts_use_canonical_featured_media_and_guard_its_lifecycle(self):
@@ -2628,7 +4125,11 @@ class TenantIsolationAPITests(TransactionTestCase):
             "mode": "custom",
             "source": "render(<Hero />);",
             "media_slots": {
-                "hero_primary": {"media_id": first_id, "preset": "hero"}
+                "hero_primary": {
+                    "media_id": first_id,
+                    "preset": "hero",
+                    "label": "School hero — campus and learning community",
+                }
             },
         }
         self.tenant.site_draft_hero = copy.deepcopy(self.tenant.site_hero)
@@ -2666,6 +4167,10 @@ class TenantIsolationAPITests(TransactionTestCase):
             if item["section_type"] == "custom_hero"
         )
         self.assertEqual(hero_placement["preset"]["key"], "hero")
+        self.assertEqual(hero_placement["slot_name"], "hero_primary")
+        self.assertEqual(
+            hero_placement["label"], "School hero — campus and learning community"
+        )
         response = self.client.patch(
             endpoint,
             {
@@ -2725,6 +4230,12 @@ class TenantIsolationAPITests(TransactionTestCase):
         self.assertEqual(live_section["props"]["focal_point"], {"x": 0.25, "y": 0.7})
         self.assertEqual(live_section["body"], "This copy must not be editable here.")
         self.assertEqual(self.tenant.site_hero["source"], "render(<Hero />);")
+        snapshot = TenantSiteSnapshot.objects.get(tenant=self.tenant)
+        self.assertEqual(
+            snapshot.configuration["site_layout"]["pages"]["/"]["sections"][0]["props"]["media_id"],
+            second_id,
+        )
+        self.assertEqual(snapshot.configuration["site_hero"], self.tenant.site_hero)
 
         response = self.client.patch(
             endpoint,

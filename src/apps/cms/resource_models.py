@@ -2,10 +2,10 @@
 
 from urllib.parse import urlencode
 
-from django.core.validators import MaxValueValidator, MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db import models
 
-from .models import ResourceTenantModel, TenantModel
+from .models import Post, ResourceTenantModel, TenantModel
 
 class BusinessProfile(ResourceTenantModel):
     logo = models.URLField(blank=True)
@@ -75,6 +75,7 @@ class Inquiries(ResourceTenantModel):
     email = models.EmailField(max_length=254, blank=True, null=True)
     phone = models.CharField(max_length=255, blank=True, null=True)
     message = models.TextField(blank=True, null=True)
+    consent_at = models.DateTimeField(null=True, blank=True, editable=False)
     reference_image = models.ImageField(
         upload_to="inquiries/%Y/%m/",
         blank=True,
@@ -216,6 +217,7 @@ class NotificationSubscriptions(ResourceTenantModel):
 class Authors(ResourceTenantModel):
     bio = models.TextField(blank=True)
     avatar = models.URLField(blank=True)
+    avatar_media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="author_avatars")
     name = models.CharField(max_length=255)
     email = models.EmailField(max_length=254, blank=True, null=True)
     url = models.URLField(max_length=200, blank=True, null=True)
@@ -241,7 +243,13 @@ class Categories(ResourceTenantModel):
 class TeamMembers(ResourceTenantModel):
     department = models.ForeignKey("cms.Departments", null=True, blank=True, on_delete=models.SET_NULL, related_name="members")
     bio = models.TextField(blank=True)
+    credentials = models.JSONField(default=list, blank=True)
+    jurisdictions = models.JSONField(default=list, blank=True)
+    languages = models.JSONField(default=list, blank=True)
+    specialties = models.JSONField(default=list, blank=True)
+    clinic_location_slugs = models.JSONField(default=list, blank=True)
     photo = models.URLField(blank=True)
+    photo_media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="team_member_photos")
     availability = models.JSONField(default=dict, blank=True)
     name = models.CharField(max_length=255)
     email = models.EmailField(max_length=254, blank=True, null=True)
@@ -335,6 +343,10 @@ class JobPostings(ResourceTenantModel):
 
 class Services(ResourceTenantModel):
     category = models.ForeignKey("cms.ServiceCategories", null=True, blank=True, on_delete=models.SET_NULL, related_name="services")
+    preparation = models.TextField(blank=True, null=True)
+    scope = models.JSONField(default=list, blank=True)
+    process = models.JSONField(default=list, blank=True)
+    related_practitioners = models.JSONField(default=list, blank=True)
     duration_minutes = models.PositiveIntegerField(null=True, blank=True)
     capacity = models.PositiveIntegerField(default=1, blank=True)
     image = models.URLField(blank=True)
@@ -617,6 +629,7 @@ class Reviews(ResourceTenantModel):
 
 class Offers(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="offers")
     code = models.CharField(max_length=64, blank=True)
     starts_at = models.DateTimeField(null=True, blank=True)
     ends_at = models.DateTimeField(null=True, blank=True)
@@ -690,8 +703,72 @@ class Documents(ResourceTenantModel):
         verbose_name_plural = "documentss"
 
 
+class SchoolNotices(ResourceTenantModel):
+    """A public, expiring school announcement, separate from internal posts."""
+
+    category = models.CharField(max_length=64, blank=True)
+    locale = models.CharField(
+        max_length=12,
+        default="en",
+        validators=[
+            RegexValidator(
+                regex=r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$",
+                message="Use a BCP-47-like locale such as en, ne, or en-US.",
+            )
+        ],
+    )
+    summary = models.TextField(blank=True)
+    body = models.TextField(blank=True)
+    expires_at = models.DateField(null=True, blank=True)
+    is_pinned = models.BooleanField(default=False)
+    pin_order = models.PositiveSmallIntegerField(default=0)
+    attachments = models.ManyToManyField(
+        "cms.MediaBlock",
+        blank=True,
+        related_name="school_notice_attachments",
+    )
+
+    class Meta:
+        db_table = "cms_school_notices"
+        ordering = ("-is_pinned", "pin_order", "-published_at", "slug")
+        verbose_name = "school notice"
+        verbose_name_plural = "school notices"
+
+
+class SchoolPublications(ResourceTenantModel):
+    """A public catalogue entry whose downloadable file is a canonical media asset."""
+
+    category = models.CharField(max_length=64, blank=True)
+    locale = models.CharField(
+        max_length=12,
+        default="en",
+        validators=[
+            RegexValidator(
+                regex=r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$",
+                message="Use a BCP-47-like locale such as en, ne, or en-US.",
+            )
+        ],
+    )
+    description = models.TextField(blank=True)
+    expires_at = models.DateField(null=True, blank=True)
+    file_media = models.ForeignKey(
+        "cms.MediaBlock",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="school_publications",
+    )
+
+    class Meta:
+        db_table = "cms_school_publications"
+        ordering = ("sort_order", "-published_at", "slug")
+        verbose_name = "school publication"
+        verbose_name_plural = "school publications"
+
+
 class Albums(ResourceTenantModel):
     cover_image = models.URLField(blank=True)
+    cover_media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="cover_albums")
     display_order = models.PositiveIntegerField(default=0)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
@@ -731,6 +808,7 @@ class GalleryItems(ResourceTenantModel):
 
 class Projects(ResourceTenantModel):
     cover_image = models.URLField(blank=True)
+    cover_media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="cover_projects")
     client = models.CharField(max_length=255, blank=True)
     completed_on = models.DateField(null=True, blank=True)
     name = models.CharField(max_length=255)
@@ -746,8 +824,15 @@ class Projects(ResourceTenantModel):
 
 class Locations(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="locations")
     opening_hours = models.JSONField(default=dict, blank=True)
     is_primary = models.BooleanField(default=False)
+    operational_status = models.CharField(
+        max_length=16,
+        choices=[("active", "Active"), ("inactive", "Inactive")],
+        blank=True,
+        null=True,
+    )
     name = models.CharField(max_length=255)
     address = models.TextField(blank=True, null=True)
     latitude = models.DecimalField(
@@ -933,6 +1018,7 @@ class RecurringSubscriptions(ResourceTenantModel):
 
 class Events(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="events")
     starts_at = models.DateTimeField(null=True, blank=True)
     ends_at = models.DateTimeField(null=True, blank=True)
     capacity = models.PositiveIntegerField(null=True, blank=True)
@@ -1027,6 +1113,7 @@ class Treatments(ResourceTenantModel):
 
 class Rooms(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="rooms")
     room_type_record = models.ForeignKey("cms.RoomTypes", null=True, blank=True, on_delete=models.SET_NULL, related_name="rooms")
     rate = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     facilities = models.JSONField(default=list, blank=True)
@@ -1043,6 +1130,7 @@ class Rooms(ResourceTenantModel):
 
 class RoomTypes(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="room_types")
     base_rate = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
     facilities = models.JSONField(default=list, blank=True)
     name = models.CharField(max_length=255)
@@ -1056,7 +1144,40 @@ class RoomTypes(ResourceTenantModel):
 
 
 class Programs(ResourceTenantModel):
+    PROGRAMME_TYPE_CHOICES = [
+        ("long_term", "Long-term programme"),
+        ("short_term", "Short-term programme"),
+        ("pre_diploma", "Pre-diploma"),
+        ("school_stage", "School stage"),
+        ("other", "Other"),
+    ]
+
     image = models.URLField(blank=True)
+    featured_media = models.ForeignKey(
+        "cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="featured_programs",
+    )
+    programme_type = models.CharField(
+        max_length=64, blank=True, choices=PROGRAMME_TYPE_CHOICES
+    )
+    locale = models.CharField(
+        max_length=12,
+        default="en",
+        validators=[
+            RegexValidator(
+                regex=r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$",
+                message="Use a BCP-47-like locale such as en, ne, or en-US.",
+            )
+        ],
+    )
+    award = models.CharField(max_length=255, blank=True)
+    requirements = models.TextField(blank=True)
+    competencies = models.JSONField(default=list, blank=True)
+    application_start = models.DateField(null=True, blank=True)
+    application_end = models.DateField(null=True, blank=True)
+    # Retained for compatibility with existing drafts. New curriculum content
+    # is stored as ordered ProgramCurriculumStage/ProgramCurriculumSubject rows.
+    curriculum = models.JSONField(default=list, blank=True)
     duration_months = models.PositiveIntegerField(null=True, blank=True)
     capacity = models.PositiveIntegerField(null=True, blank=True)
     name = models.CharField(max_length=255)
@@ -1068,6 +1189,57 @@ class Programs(ResourceTenantModel):
         db_table = "cms_programs"
         verbose_name = "programs"
         verbose_name_plural = "programss"
+
+
+class ProgramCurriculumStage(TenantModel):
+    """One ordered year, semester, or other curriculum section of a programme."""
+
+    program = models.ForeignKey(
+        Programs,
+        on_delete=models.CASCADE,
+        related_name="curriculum_stages",
+    )
+    title = models.CharField(max_length=255)
+    year_number = models.PositiveSmallIntegerField(null=True, blank=True)
+    semester_number = models.PositiveSmallIntegerField(null=True, blank=True)
+    display_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "cms_program_curriculum_stages"
+        ordering = ("display_order", "pk")
+
+
+class ProgramCurriculumSubject(TenantModel):
+    """A subject entry belonging to one ordered curriculum stage."""
+
+    stage = models.ForeignKey(
+        ProgramCurriculumStage,
+        on_delete=models.CASCADE,
+        related_name="subjects",
+    )
+    code = models.CharField(max_length=64, blank=True)
+    title = models.CharField(max_length=255)
+    theory_hours = models.PositiveSmallIntegerField(null=True, blank=True)
+    practical_hours = models.PositiveSmallIntegerField(null=True, blank=True)
+    maximum_marks = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0)],
+    )
+    pass_marks = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(0)],
+    )
+    display_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        db_table = "cms_program_curriculum_subjects"
+        ordering = ("display_order", "pk")
 
 
 class Applications(ResourceTenantModel):
@@ -1134,6 +1306,7 @@ class Cases(ResourceTenantModel):
 
 class MenuSections(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="menu_sections")
     display_order = models.PositiveIntegerField(default=0)
     name = models.CharField(max_length=255)
     description = models.TextField(blank=True, null=True)
@@ -1147,6 +1320,7 @@ class MenuSections(ResourceTenantModel):
 
 class MenuItems(ResourceTenantModel):
     image = models.URLField(blank=True)
+    media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="menu_items")
     section_record = models.ForeignKey("cms.MenuSections", null=True, blank=True, on_delete=models.SET_NULL, related_name="items")
     dietary_tags = models.JSONField(default=list, blank=True)
     is_available = models.BooleanField(default=True)
@@ -1164,6 +1338,7 @@ class MenuItems(ResourceTenantModel):
 
 class Properties(ResourceTenantModel):
     featured_image = models.URLField(blank=True)
+    featured_media = models.ForeignKey("cms.MediaBlock", null=True, blank=True, on_delete=models.PROTECT, related_name="featured_properties")
     gallery = models.JSONField(default=list, blank=True)
     bedrooms = models.PositiveIntegerField(null=True, blank=True)
     bathrooms = models.PositiveIntegerField(null=True, blank=True)
@@ -1279,6 +1454,7 @@ class AttendanceRecords(TenantModel):
 
 # Explicit dispatch map used by the endpoint layer. No model is generated at runtime.
 RESOURCE_MODELS = {
+    ('blog', 'posts'): Post,
     ('settings', 'business-profile'): BusinessProfile,
     ('settings', 'social-links'): SocialLinks,
     ('contact_management', 'forms'): Forms,
@@ -1316,6 +1492,8 @@ RESOURCE_MODELS = {
     ('membership', 'plans'): MembershipPlans,
     ('membership', 'memberships'): Memberships,
     ('document_management', 'documents'): Documents,
+    ('blog', 'notices'): SchoolNotices,
+    ('document_management', 'publications'): SchoolPublications,
     ('gallery', 'albums'): Albums,
     ('gallery', 'gallery-items'): GalleryItems,
     ('gallery', 'projects'): Projects,

@@ -6,6 +6,11 @@
 .tenant-preset-guide p, .tenant-preset-guide small { margin: 0; }
 .tenant-preset-guide p { max-width: 55rem; color: var(--body-fg); }
 .tenant-preset-guide small { color: var(--body-quiet-color); }
+.tenant-module-views { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 .7rem; padding: .25rem; border: 1px solid var(--hairline-color); border-radius: 8px; background: var(--darkened-bg); }
+.tenant-module-views button { min-height: 2.3rem; padding: .45rem .85rem; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--body-quiet-color); cursor: pointer; font-weight: 650; }
+.tenant-module-views button[aria-pressed="true"] { border-color: var(--hairline-color); background: var(--body-bg); color: var(--body-fg); box-shadow: 0 1px 3px rgb(0 0 0 / 7%); }
+.tenant-module-views button:focus-visible, .tenant-module-toolbar button:focus-visible, .tenant-module-option:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+.tenant-module-empty { margin: 0 0 .75rem; padding: 1rem; border: 1px dashed var(--hairline-color); border-radius: 6px; color: var(--body-quiet-color); }
 .tenant-module-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .55rem; margin-bottom: 1rem; padding: .8rem; border: 1px solid var(--hairline-color); border-radius: 8px; background: var(--darkened-bg); }
 .tenant-module-toolbar label { display: grid; min-width: min(19rem, 100%); flex: 1; gap: .3rem; color: var(--body-quiet-color); font-size: .72rem; font-weight: 700; }
 .tenant-module-toolbar input { box-sizing: border-box; width: 100%; min-height: 2.35rem; }
@@ -23,6 +28,7 @@
 .tenant-module-options > div { min-width: 0; }
 .tenant-module-option { position: relative; display: flex !important; box-sizing: border-box; align-items: flex-start; width: 100%; height: 100%; min-height: 5.2rem; gap: .7rem; padding: .8rem; border: 1px solid var(--hairline-color); border-radius: 7px; background: var(--body-bg); cursor: pointer; transition: border-color 140ms ease, background 140ms ease, transform 140ms ease; }
 .tenant-module-option:hover { border-color: color-mix(in srgb, var(--primary) 48%, var(--hairline-color)); background: color-mix(in srgb, var(--primary) 4%, var(--body-bg)); transform: translateY(-1px); }
+.tenant-module-recommended .tenant-module-option:not(.tenant-module-required) { border-color: color-mix(in srgb, var(--primary) 34%, var(--hairline-color)); }
 .tenant-module-option input { flex: 0 0 auto; margin-top: .2rem; }
 .tenant-module-copy { display: grid; min-width: 0; gap: .25rem; padding-right: .25rem; }
 .tenant-module-name { color: var(--body-fg); font-weight: 700; }

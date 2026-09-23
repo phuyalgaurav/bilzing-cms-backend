@@ -141,8 +141,8 @@ PRESETS = {
         ),
     },
     "school": {
-        "label": "School or college",
-        "description": "Admissions, students, events, documents and school news.",
+        "label": "School or educational institute",
+        "description": "Admissions, programmes, people, news, events and campus media.",
         "modules": (
             "blog",
             "events",
@@ -151,6 +151,9 @@ PRESETS = {
             "notifications",
             "gallery",
             "contact_management",
+            "seo_management",
+            "analytics",
+            "faq",
             "admissions",
             "student_management",
         ),

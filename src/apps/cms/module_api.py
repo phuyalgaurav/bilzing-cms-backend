@@ -140,12 +140,12 @@ RESOURCE_FIELD_OVERRIDES = {
     "reports": (_field("name", required=True), _DATE, _field("filters", type="json")),
     "templates": (_field("name", required=True), _field("subject"), _field("body", type="textarea"), _STATUS),
     "notification-subscriptions": (_EMAIL, _field("channel", type="select", options=(("email", "Email"), ("sms", "SMS"), ("push", "Push"))), _STATUS),
-    "authors": (_field("name", required=True), _EMAIL, _URL, _DESCRIPTION),
+    "authors": (_field("name", required=True), _field("avatar_media", type="media"), _EMAIL, _URL, _DESCRIPTION),
     "categories": (_field("name", required=True), _DESCRIPTION),
-    "team-members": (_field("name", required=True), _EMAIL, _PHONE, _field("role"), _URL, _STATUS),
+    "team-members": (_field("name", required=True), _field("photo_media", type="media"), _EMAIL, _PHONE, _field("role"), _field("credentials", type="json"), _field("jurisdictions", type="json"), _field("languages", type="json"), _URL, _STATUS),
     "departments": (_field("name", required=True), _DESCRIPTION, _STATUS),
     "job-postings": (_field("location"), _DESCRIPTION, _DATE, _STATUS),
-    "services": (_field("name", required=True), _DESCRIPTION, _PRICE, _field("duration", type="number"), _STATUS),
+    "services": (_field("name", required=True), _DESCRIPTION, _field("preparation", type="textarea"), _field("scope", type="json"), _field("process", type="json"), _field("related_practitioners", type="json"), _PRICE, _field("duration", type="number"), _STATUS),
     "service-categories": (_field("name", required=True), _DESCRIPTION, _STATUS),
     "products": (_field("name", required=True), _DESCRIPTION, _PRICE, _field("sku"), _field("quantity", type="number"), _STATUS),
     "product-categories": (_field("name", required=True), _DESCRIPTION, _STATUS),
@@ -162,16 +162,16 @@ RESOURCE_FIELD_OVERRIDES = {
     "appointments": (_field("customer", required=True), _DATE, _field("start_time"), _field("service"), _STATUS, _NOTES),
     "customers": (_field("name", required=True), _EMAIL, _PHONE, _field("address", type="textarea"), _NOTES),
     "reviews": (_field("author", required=True), _field("rating", type="number"), _field("comment", type="textarea"), _STATUS),
-    "offers": (_field("name", required=True), _DESCRIPTION, _field("discount", type="number"), _DATE, _STATUS),
+    "offers": (_field("name", required=True), _field("media", type="media"), _DESCRIPTION, _field("discount", type="number"), _DATE, _STATUS),
     "membership-plans": (_field("name", required=True), _DESCRIPTION, _PRICE, _field("interval"), _STATUS),
     "memberships": (_field("customer", required=True), _field("plan"), _DATE, _STATUS),
     "documents": (_field("name", required=True), _URL, _field("file_type"), _DESCRIPTION),
-    "albums": (_field("name", required=True), _DESCRIPTION, _field("url", type="media")),
+    "albums": (_field("name", required=True), _field("cover_media", type="media"), _DESCRIPTION, _field("url", type="media")),
     "gallery-items": (_field("name", required=True), _field("url", type="media"), _field("alt_text"), _DESCRIPTION),
-    "projects": (_field("name", required=True), _DESCRIPTION, _URL, _STATUS),
+    "projects": (_field("name", required=True), _field("cover_media", type="media"), _DESCRIPTION, _URL, _STATUS),
     "locations": (
         _field("name", required=True),
-        _field("image", type="url"),
+        _field("media", type="media"),
         _field(
             "address",
             type="textarea",
@@ -209,22 +209,22 @@ RESOURCE_FIELD_OVERRIDES = {
     "invoices": (_field("customer", required=True), _AMOUNT, _DATE, _STATUS, _field("due_date", type="date")),
     "subscription-plans": (_field("name", required=True), _DESCRIPTION, _PRICE, _field("interval"), _STATUS),
     "recurring-subscriptions": (_field("customer", required=True), _field("plan"), _DATE, _STATUS),
-    "events": (_field("name", required=True), _DESCRIPTION, _DATE, _field("start_time"), _field("location"), _STATUS),
+    "events": (_field("name", required=True), _field("media", type="media"), _DESCRIPTION, _DATE, _field("start_time"), _field("location"), _STATUS),
     "registrations": (_field("event", required=True), _field("attendee", required=True), _EMAIL, _STATUS),
     "faqs": (_field("question", required=True), _field("answer", type="textarea"), _STATUS),
     "faq-categories": (_field("name", required=True), _DESCRIPTION, _STATUS),
     "patients": (_field("name", required=True), _EMAIL, _PHONE, _field("date_of_birth", type="date"), _NOTES),
     "treatments": (_field("patient", required=True), _field("treatment", required=True), _DATE, _NOTES),
-    "rooms": (_field("name", required=True), _field("room_type"), _field("capacity", type="number"), _STATUS),
-    "room-types": (_field("name", required=True), _DESCRIPTION, _field("capacity", type="number")),
-    "programs": (_field("name", required=True), _DESCRIPTION, _PRICE, _STATUS),
+    "rooms": (_field("name", required=True), _field("media", type="media"), _field("room_type"), _field("capacity", type="number"), _STATUS),
+    "room-types": (_field("name", required=True), _field("media", type="media"), _DESCRIPTION, _field("capacity", type="number")),
+    "programs": (_field("name", required=True), _DESCRIPTION, _field("programme_type"), _field("award"), _field("duration_months", type="number"), _field("requirements", type="textarea"), _field("application_start", type="date"), _field("application_end", type="date"), _field("curriculum", type="json"), _PRICE, _STATUS),
     "applications": (_field("applicant", required=True), _field("program"), _EMAIL, _STATUS, _NOTES),
     "students": (_field("name", required=True), _EMAIL, _field("program"), _STATUS),
     "classes": (_field("name", required=True), _field("teacher"), _DATE, _STATUS),
     "cases": (_field("name", required=True), _field("client"), _STATUS, _NOTES),
-    "menu-sections": (_field("name", required=True), _DESCRIPTION, _STATUS),
-    "menu-items": (_field("name", required=True), _DESCRIPTION, _PRICE, _field("section"), _STATUS),
-    "properties": (_field("name", required=True), _DESCRIPTION, _PRICE, _field("address", type="textarea"), _STATUS),
+    "menu-sections": (_field("name", required=True), _field("media", type="media"), _DESCRIPTION, _STATUS),
+    "menu-items": (_field("name", required=True), _field("media", type="media"), _DESCRIPTION, _PRICE, _field("section"), _STATUS),
+    "properties": (_field("name", required=True), _field("featured_media", type="media"), _DESCRIPTION, _PRICE, _field("address", type="textarea"), _STATUS),
     "property-inquiries": (_field("name", required=True), _EMAIL, _PHONE, _field("property"), _NOTES, _STATUS),
 }
 
@@ -315,14 +315,82 @@ def resource_fields(module_key, resource_type):
             "id", "title", "slug", "status", "visibility", "published_at",
             "sort_order", "created_at", "updated_at",
         }
+        if (module_key, resource_type) == ("contact_management", "inquiries"):
+            excluded.add("consent_at")
         fields = _model_fields(resource_model(module_key, resource_type), excluded)
+        if (module_key, resource_type) == ("team_management", "team-members"):
+            return (
+                *(
+                    replace(
+                        field,
+                        label="Clinic locations",
+                        relation_endpoint="/api/v1/admin/locations/",
+                        relation_label_field="name",
+                        help_text="Link this clinician to published clinic locations. Private, draft, or inactive locations will not appear publicly.",
+                    ) if field.key == "clinic_location_slugs" else field
+                    for field in fields
+                    if field.key not in {"photo", "photo_media"}
+                ),
+                _field(
+                    "photo_media_id",
+                    label="Portrait",
+                    type="media",
+                    help_text="Choose an approved portrait from the Media Library.",
+                ),
+            )
+        if (module_key, resource_type) == ("admissions", "programs"):
+            return (
+                *(field for field in fields if field.key not in {"image", "featured_media", "curriculum"}),
+                _field(
+                    "featured_media_id",
+                    label="Programme image",
+                    type="media",
+                    help_text="Choose an approved image from this tenant's Media Library.",
+                ),
+                _field(
+                    "curriculum_stages",
+                    label="Ordered curriculum",
+                    type="ordered_curriculum",
+                    help_text=(
+                        "Edit years or semesters and their ordered subjects. "
+                        "Saving replaces the complete curriculum; removed stages and subjects are deleted."
+                    ),
+                ),
+            )
+        if (module_key, resource_type) == ("blog", "notices"):
+            return (
+                *fields,
+                _field(
+                    "attachment_media_ids",
+                    label="Approved attachments",
+                    type="media_asset_list",
+                    help_text="Select up to 20 active, rights-cleared images or documents from this tenant's Media Library.",
+                ),
+            )
+        if (module_key, resource_type) == ("document_management", "publications"):
+            return (
+                *(field for field in fields if field.key != "file_media"),
+                _field(
+                    "file_media_id",
+                    label="Publication file",
+                    type="media",
+                    required=False,
+                    help_text="Choose a rights-cleared document from this tenant's Media Library; required before public publishing.",
+                ),
+            )
         if (module_key, resource_type) in {
             ("service_catalog", "services"),
             ("product_catalog", "products"),
         }:
             return (
                 *(
-                    field
+                    replace(
+                        field,
+                        label="Related practitioners",
+                        relation_endpoint="/api/v1/admin/team-members/",
+                        relation_label_field="name",
+                        help_text="Only published, active profiles appear on the public page.",
+                    ) if (module_key, resource_type) == ("service_catalog", "services") and field.key == "related_practitioners" else field
                     for field in fields
                     if field.key not in {"image", "media"}
                 ),
@@ -457,8 +525,8 @@ MODULE_APIS = {
         ("templates", "subscriptions"), public_create=("subscriptions",)
     ),
     "blog": ModuleAPI(
-        ("posts", "authors", "categories"),
-        public_read=("posts", "authors", "categories"),
+        ("posts", "authors", "categories", "notices"),
+        public_read=("posts", "authors", "categories", "notices"),
         dedicated=("posts",),
     ),
     "team_management": ModuleAPI(
@@ -498,7 +566,9 @@ MODULE_APIS = {
         public_read=("plans",),
         public_create=("memberships",),
     ),
-    "document_management": ModuleAPI(("documents",)),
+    "document_management": ModuleAPI(
+        ("documents", "publications"), public_read=("publications",)
+    ),
     "gallery": ModuleAPI(
         ("albums", "gallery-items", "projects"),
         public_read=("albums", "gallery-items", "projects"),
@@ -569,7 +639,7 @@ CANONICAL_RESOURCE_PATHS = {
 
 
 PUBLIC_CREATE_FIELDS = {
-    ("contact_management", "inquiries"): {"name", "email", "phone", "message", "source", "reference_image"},
+    ("contact_management", "inquiries"): {"name", "email", "phone", "message", "source", "reference_image", "consent"},
     ("analytics", "events"): {
         "client_event_id", "event_name", "occurred_at", "source", "metadata",
         "session_id", "path", "page_title", "landing_page", "referrer",
@@ -592,6 +662,7 @@ PUBLIC_CREATE_FIELDS = {
 
 
 PUBLIC_READ_HIDDEN_FIELDS = {
+    ("document_management", "documents"): {"access_level"},
     ("contact_management", "forms"): {"recipient_email"},
     ("seo_management", "redirects"): {"hit_count"},
     ("team_management", "departments"): {"manager_email"},
@@ -603,7 +674,7 @@ PUBLIC_READ_HIDDEN_FIELDS = {
 }
 
 
-def module_api_payload(module_key, *, public=False, request=None, tenant=None):
+def module_api_payload(module_key, *, public=False, request=None, tenant=None, experience=None):
     contract = MODULE_APIS[module_key]
     resources = []
     for resource in contract.resources:
@@ -636,9 +707,18 @@ def module_api_payload(module_key, *, public=False, request=None, tenant=None):
                 if has_tenant_action(request, canonical_path, action)
             ]
         fields = resource_fields(module_key, resource)
-        public_create_fields = PUBLIC_CREATE_FIELDS.get(
-            (module_key, resource), set()
-        )
+        public_create_fields = PUBLIC_CREATE_FIELDS.get((module_key, resource), set())
+        if public and (module_key, resource) == ("contact_management", "inquiries"):
+            selected = experience if experience is not None else getattr(tenant, "site_experience", None)
+            is_law = (selected or {}).get("id") == "law_firm"
+            if is_law:
+                fields = (*fields, _field(
+                    "consent", label="I agree to be contacted about this consultation request",
+                    type="boolean", required=True,
+                    help_text="Sending a request does not create an attorney-client relationship.",
+                ))
+            else:
+                public_create_fields = public_create_fields - {"consent"}
         if public:
             hidden_fields = PUBLIC_READ_HIDDEN_FIELDS.get(
                 (module_key, resource), set()

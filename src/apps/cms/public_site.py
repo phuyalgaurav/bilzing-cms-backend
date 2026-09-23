@@ -23,6 +23,8 @@ PUBLIC_SITE_FEATURES = (
     PublicSiteFeature("/contact", "contact_management", "Contact us", "Send a message to the team.", create="inquiries", submit_label="Send message"),
     PublicSiteFeature("/newsletter", "notifications", "Newsletter", "Choose how you would like to receive updates.", create="subscriptions", submit_label="Subscribe"),
     PublicSiteFeature("/blog", "blog", "Blog and news", "Stories, updates and useful information.", read="posts", detail=True),
+    PublicSiteFeature("/notices", "blog", "Notices", "Current announcements from the school or organisation.", read="notices", detail=True),
+    PublicSiteFeature("/publications", "document_management", "Publications", "Public prospectuses and downloadable resources.", read="publications", detail=True),
     PublicSiteFeature("/blog/authors", "blog", "Authors", "Meet the people behind the stories.", read="authors"),
     PublicSiteFeature("/blog/categories", "blog", "Topics", "Browse news and articles by topic.", read="categories"),
     PublicSiteFeature("/team", "team_management", "Our team", "Meet the people who make the work possible.", read="team-members", detail=True),
@@ -97,12 +99,13 @@ def public_site_feature_payloads(tenant, layout=None, *, include_unavailable=Fal
     enabled_modules = set(tenant.enabled_modules)
     payloads = []
     for feature in PUBLIC_SITE_FEATURES:
-        if feature.module not in enabled_modules:
+        module_enabled = feature.module in enabled_modules
+        if not module_enabled and not include_unavailable:
             continue
-        read_available = bool(feature.read) and public_resource_allowed(
+        read_available = module_enabled and bool(feature.read) and public_resource_allowed(
             tenant, feature.module, feature.read, "read"
         )
-        create_available = bool(feature.create) and public_resource_allowed(
+        create_available = module_enabled and bool(feature.create) and public_resource_allowed(
             tenant, feature.module, feature.create, "create"
         )
         available = read_available or create_available
@@ -131,6 +134,8 @@ def public_site_feature_payloads(tenant, layout=None, *, include_unavailable=Fal
                 # feature route; authored Navigation records remain independent.
                 "showInNavigation": config.get("show_in_navigation") is True,
                 "navigationLabel": str(config.get("navigation_label") or config.get("title") or feature.title),
+                **({"moduleEnabled": module_enabled} if include_unavailable else {}),
+                **({"configuredPath": feature.path} if include_unavailable else {}),
             }
         )
         payloads.append(payload)

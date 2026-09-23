@@ -229,6 +229,10 @@ class PostSerializer(FeaturedMediaSerializer):
             "featured_media_id",
             "featured_media",
             "tags",
+            "notice_category",
+            "notice_locale",
+            "notice_pinned",
+            "notice_expires_at",
             "created_at",
             "updated_at",
         )

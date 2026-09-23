@@ -32,7 +32,10 @@ if not AWS_STORAGE_BUCKET_NAME:
     STORAGES["default"] = {"BACKEND": "django.core.files.storage.FileSystemStorage"}
 MEDIA_ROOT = BASE_DIR / "media"
 
-CORS_ALLOW_ALL_ORIGINS = True
+# Tenant domains are authorized dynamically by the CMS CORS signal.  A
+# wildcard here would bypass that boundary and make the local environment
+# behave differently from a deployed shared runtime.
+CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_HEADERS = [
     "accept",
     "accept-encoding",

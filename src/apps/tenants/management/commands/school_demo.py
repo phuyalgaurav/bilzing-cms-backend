@@ -68,6 +68,71 @@ SCHOOL_TENANT = {
             "media_key": "campus-hero",
         },
     ],
+    "programmes": [
+        {
+            "slug": "early-years-primary",
+            "name": "Early Years & Primary",
+            "description": "Playful foundations, strong literacy and numeracy, and time to explore with confidence.",
+            "programme_type": "school_stage",
+            "award": "Primary school pathway",
+            "requirements": "Age-appropriate readiness conversation with the admissions team.",
+            "media_key": "learning-lab",
+        },
+        {
+            "slug": "middle-school",
+            "name": "Middle School",
+            "description": "Interdisciplinary learning, thoughtful mentoring and practical projects that make ideas tangible.",
+            "programme_type": "school_stage",
+            "award": "Middle school pathway",
+            "requirements": "Previous school records and a family conversation.",
+            "media_key": "student-life",
+        },
+        {
+            "slug": "senior-school",
+            "name": "Senior School",
+            "description": "Focused academic pathways, leadership opportunities and guidance for life after Grade 12.",
+            "programme_type": "school_stage",
+            "award": "Senior school pathway",
+            "requirements": "Academic records and a conversation about pathway fit.",
+            "media_key": "campus-hero",
+        },
+    ],
+    "publications": [
+        {
+            "slug": "school-handbook",
+            "name": "School handbook",
+            "description": "A practical guide to the school day, community expectations and useful contacts.",
+            "file_type": "PDF",
+        },
+        {
+            "slug": "admissions-guide",
+            "name": "Admissions guide",
+            "description": "The steps, dates and information families need before applying.",
+            "file_type": "PDF",
+        },
+    ],
+    "staff": [
+        {
+            "name": "Maya Shrestha",
+            "role": "Principal",
+            "bio": "Leads the school community and works with families on a thoughtful, connected learning journey.",
+            "media_key": "campus-hero",
+        },
+        {
+            "name": "Arjun Rai",
+            "role": "Head of Learning",
+            "bio": "Supports teachers and students with practical, curious approaches to learning.",
+            "media_key": "learning-lab",
+        },
+    ],
+    "albums": [
+        {
+            "slug": "life-on-campus",
+            "name": "Life on campus",
+            "description": "A glimpse of learning, making and time together beyond the timetable.",
+            "media_key": "student-life",
+        },
+    ],
     # These exact slugs were created by older versions of the local demo. Keep
     # cleanup explicit so reseeding never removes pages an editor created.
     "legacy_page_slugs": ["services"],
@@ -146,26 +211,28 @@ SCHOOL_TENANT = {
             },
             "/blog/authors": {"enabled": False},
             "/blog/categories": {"enabled": False},
-            "/team": {"enabled": False},
             "/team/departments": {"enabled": False},
             "/careers": {"enabled": False},
-            "/gallery": {"enabled": False},
             "/gallery/albums": {"enabled": False},
             "/portfolio": {"enabled": False},
             "/events": {"enabled": False},
             "/faqs": {"enabled": False},
             "/faqs/categories": {"enabled": False},
+            "/notices": {"show_in_navigation": True, "navigation_label": "Notices"},
+            "/publications": {"show_in_navigation": True, "navigation_label": "Publications"},
         }
     },
     "page_titles": {
         "home": "Home", "about": "About", "admissions": "Admissions",
         "student-life": "Student Life", "news": "News", "contact": "Contact",
+        "notices": "Notices", "publications": "Publications",
     },
     "navigation": [
         {"label": "Home", "href": "/"}, {"label": "About", "href": "/about"},
         {"label": "Admissions", "href": "/admissions"},
         {"label": "Student Life", "href": "/student-life"},
-        {"label": "News", "href": "/news"}, {"label": "Contact", "href": "/contact"},
+        {"label": "News", "href": "/news"}, {"label": "Notices", "href": "/notices"},
+        {"label": "Publications", "href": "/publications"}, {"label": "Contact", "href": "/contact"},
     ],
 }
 

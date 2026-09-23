@@ -175,6 +175,11 @@ class Command(BaseCommand):
             "site_access": "public",
             "is_active": True,
         }
+        # Seeded school fixtures exercise the new experience contract while
+        # keeping the other compatibility tenants on the legacy renderer.
+        if definition["key"] == SCHOOL_TENANT["key"]:
+            values["site_experience"] = {"id": "school", "version": 1, "variant": "default", "settings": {}}
+            values["site_draft_experience"] = copy.deepcopy(values["site_experience"])
         theme = {**default_admin_theme(), **definition["theme"], "brand_name": definition["name"]}
         values["site_theme"] = theme
         values["site_draft_theme"] = theme
@@ -214,7 +219,9 @@ class Command(BaseCommand):
             page_titles = definition.get("page_titles", {"home": "Home", "about": "About"})
             for slug, title in page_titles.items():
                 path = "/" if slug == "home" else f"/{slug}"
-                first_section = definition["layout"]["pages"][path]["sections"][0]
+                page_config = definition.get("layout", {}).get("pages", {}).get(path, {})
+                sections = page_config.get("sections", []) if isinstance(page_config, dict) else []
+                first_section = sections[0] if sections else {}
                 excerpt = first_section.get("body") or f"Learn about {tenant.name}."
                 Page.objects.using(alias).update_or_create(
                     slug=slug,
@@ -262,6 +269,85 @@ class Command(BaseCommand):
                 Post.objects.using(alias).filter(
                     slug__in=legacy_post_slugs
                 ).delete()
+            for programme in definition.get("programmes", []):
+                programs_model = resource_model("admissions", "programs")
+                featured_media = MediaBlock.objects.using(alias).filter(
+                    asset_id=media_ids.get(programme.get("media_key"))
+                ).first()
+                programs_model.objects.using(alias).update_or_create(
+                    slug=programme["slug"],
+                    defaults={
+                        "name": programme["name"],
+                        "description": programme["description"],
+                        "programme_type": programme.get("programme_type", "school_stage"),
+                        "award": programme.get("award", ""),
+                        "duration_months": programme.get("duration_months"),
+                        "requirements": programme.get("requirements", ""),
+                        "status": programs_model.STATUS_PUBLISHED,
+                        "visibility": programs_model.VISIBILITY_PUBLIC,
+                        "featured_media": featured_media,
+                    },
+                )
+            for publication in definition.get("publications", []):
+                documents_model = resource_model("document_management", "documents")
+                documents_model.objects.using(alias).update_or_create(
+                    slug=publication["slug"],
+                    defaults={
+                        "name": publication["name"],
+                        "description": publication.get("description", ""),
+                        "file_type": publication.get("file_type", "PDF"),
+                        "access_level": "public",
+                        "status": documents_model.STATUS_PUBLISHED,
+                        "visibility": documents_model.VISIBILITY_PUBLIC,
+                    },
+                )
+            for staff_member in definition.get("staff", []):
+                team_model = resource_model("team_management", "team-members")
+                photo_media = MediaBlock.objects.using(alias).filter(
+                    asset_id=media_ids.get(staff_member.get("media_key"))
+                ).first()
+                team_model.objects.using(alias).update_or_create(
+                    slug=staff_member["name"].lower().replace(" ", "-"),
+                    defaults={
+                        "name": staff_member["name"],
+                        "role": staff_member.get("role", ""),
+                        "bio": staff_member.get("bio", ""),
+                        "photo_media": photo_media,
+                        "operational_status": "active",
+                        "status": team_model.STATUS_PUBLISHED,
+                        "visibility": team_model.VISIBILITY_PUBLIC,
+                    },
+                )
+            albums_model = resource_model("gallery", "albums")
+            gallery_model = resource_model("gallery", "gallery-items")
+            for position, album in enumerate(definition.get("albums", [])):
+                cover_media = MediaBlock.objects.using(alias).filter(
+                    asset_id=media_ids.get(album.get("media_key"))
+                ).first()
+                album_record, _ = albums_model.objects.using(alias).update_or_create(
+                    slug=album["slug"],
+                    defaults={
+                        "name": album["name"],
+                        "description": album.get("description", ""),
+                        "cover_media": cover_media,
+                        "display_order": position,
+                        "status": albums_model.STATUS_PUBLISHED,
+                        "visibility": albums_model.VISIBILITY_PUBLIC,
+                    },
+                )
+                gallery_model.objects.using(alias).update_or_create(
+                    slug=f'{album["slug"]}-cover',
+                    defaults={
+                        "name": album["name"],
+                        "description": album.get("description", ""),
+                        "alt_text": album["name"],
+                        "album": album_record,
+                        "media": cover_media,
+                        "media_type": "image",
+                        "status": gallery_model.STATUS_PUBLISHED,
+                        "visibility": gallery_model.VISIBILITY_PUBLIC,
+                    },
+                )
             if not definition.get("records"):
                 return media_ids
             module_key, resource_key = (

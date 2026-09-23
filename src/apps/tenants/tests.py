@@ -3,6 +3,7 @@ from base64 import b64decode
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from django.conf import settings
 from django.contrib.auth.hashers import make_password
 from django.core import mail, signing
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -138,13 +139,17 @@ class PublicSiteFeatureTests(SimpleTestCase):
 
         self.assertEqual(
             {feature["path"] for feature in features},
-            {"/about", "/admissions", "/contact", "/news"},
+            {"/about", "/admissions", "/contact", "/news", "/notices", "/team", "/publications", "/gallery"},
         )
         about = next(feature for feature in features if feature["path"] == "/about")
         self.assertFalse(about["showRead"])
         news = next(feature for feature in features if feature["path"] == "/news")
         self.assertEqual(news["read"], "posts")
         self.assertTrue(news["detail"])
+        notices = next(feature for feature in features if feature["path"] == "/notices")
+        self.assertEqual(notices["read"], "notices")
+        publications = next(feature for feature in features if feature["path"] == "/publications")
+        self.assertEqual(publications["read"], "publications")
 
     def test_public_theme_does_not_inherit_admin_width_keywords(self):
         from apps.tenants.theme import normalized_site_theme, validate_site_theme
@@ -190,7 +195,7 @@ class PublicSiteFeatureTests(SimpleTestCase):
         from apps.cms.module_api import MODULE_APIS
         from apps.cms.public_site import PUBLIC_SITE_FEATURES
 
-        self.assertEqual(len(PUBLIC_SITE_FEATURES), 37)
+        self.assertEqual(len(PUBLIC_SITE_FEATURES), 39)
         self.assertEqual(
             len({feature.path for feature in PUBLIC_SITE_FEATURES}),
             len(PUBLIC_SITE_FEATURES),
@@ -560,7 +565,7 @@ class ModuleConfigurationTests(TestCase):
         self.assertTrue(owner.check_password("A9!River-Cobalt-Quartz-726"))
         self.assertFalse(owner.is_staff)
         self.assertEqual(tenant.tenant_key, "credential-tenant")
-        self.assertEqual(tenant.domain, "credential-tenant.demo.bilzing.com")
+        self.assertEqual(tenant.domain, f"credential-tenant.demo.{settings.CMS_BASE_DOMAIN}")
         provision.assert_called_once_with(tenant.pk)
         self.assertEqual(len(mail.outbox), 0)
 
@@ -604,6 +609,13 @@ class ModuleConfigurationTests(TestCase):
         for preset in payload["presets"].values():
             self.assertLessEqual(set(preset["modules"]), known)
 
+        school = payload["presets"]["school"]
+        self.assertEqual(school["label"], "School or educational institute")
+        self.assertTrue(
+            {"admissions", "team_management", "gallery", "blog", "seo_management", "analytics", "faq"}
+            <= set(school["modules"])
+        )
+
     def test_humane_admin_groups_cover_every_module_once(self):
         grouped = [module for group in MODULE_GROUPS for module in group["modules"]]
 
@@ -639,7 +651,7 @@ class ModuleConfigurationTests(TestCase):
         )
         self.assertIn("orders", presets["restaurant"])
         self.assertIn("tenants/admin/tenant_modules.js", str(form.media))
-        self.assertIn("humane1", str(form.media))
+        self.assertIn("selector2", str(form.media))
         preset_widget = form.fields["module_preset"].widget
         groups = json.loads(preset_widget.attrs["data-module-groups"])
         descriptions = json.loads(preset_widget.attrs["data-module-descriptions"])

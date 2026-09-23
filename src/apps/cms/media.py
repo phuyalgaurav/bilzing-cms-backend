@@ -157,6 +157,22 @@ def media_rights_error(asset):
     return ""
 
 
+def media_public_approval_error(asset, *, allowed_kinds):
+    """Require an active, rights-cleared asset before exposing public downloads."""
+    from .models import MediaBlock
+
+    if not asset:
+        return "Choose a media-library file before publishing."
+    if getattr(asset, "status", None) != MediaBlock.STATUS_ACTIVE:
+        return "Only active media-library assets can be published."
+    metadata = asset.metadata if isinstance(asset.metadata, dict) else {}
+    if metadata.get("kind") not in set(allowed_kinds):
+        return "Choose an approved file type for this public attachment."
+    if asset.rights_status != MediaBlock.RIGHTS_CLEARED:
+        return "Documented, cleared media permission is required before publishing."
+    return media_rights_error(asset)
+
+
 def media_rights_warnings(asset):
     status = asset.get("rights_status", "unknown") if isinstance(asset, dict) else getattr(asset, "rights_status", "unknown")
     if status == "unknown":
@@ -351,6 +367,7 @@ def site_media_placement_targets(layout, hero):
                 if not isinstance(target, dict):
                     continue
                 path = ("media_slots", slot_name)
+                semantic_label = " ".join(str(target.get("label") or "").split())[:120]
                 output[_placement_id("hero", path)] = {
                     "root": "hero",
                     "path": path,
@@ -358,7 +375,7 @@ def site_media_placement_targets(layout, hero):
                     "page": "/",
                     "section_id": "hero",
                     "section_type": "custom_hero",
-                    "label": "Homepage custom hero",
+                    "label": semantic_label or "Homepage custom hero",
                     "detail": str(slot_name).replace("_", " ").title(),
                     "preset": media_preset(target.get("preset"), "custom_hero"),
                 }
@@ -435,7 +452,14 @@ def media_usage(tenant, asset_id):
         from apps.tenants.databases import register_tenant_database
 
         from .models import Page, Post
-        from .resource_models import GalleryItems, Products, Services
+        from .resource_models import (
+            GalleryItems,
+            Products,
+            Programs,
+            SchoolNotices,
+            SchoolPublications,
+            Services,
+        )
 
         alias = register_tenant_database(tenant.tenant_key)
         with tenant_context(tenant.tenant_key):
@@ -449,6 +473,24 @@ def media_usage(tenant, asset_id):
             ):
                 matches[f"post:{post.pk}"] = (
                     f"/news/{post.slug} — Post featured image"
+                )
+            for program in Programs.objects.using(alias).filter(
+                featured_media__asset_id=asset_id
+            ):
+                matches[f"program:{program.pk}"] = (
+                    f"/programs/{program.slug} — Programme featured image"
+                )
+            for notice in SchoolNotices.objects.using(alias).filter(
+                attachments__asset_id=asset_id
+            ).distinct():
+                matches[f"school-notice:{notice.pk}"] = (
+                    f"/notices/{notice.slug} — Notice attachment"
+                )
+            for publication in SchoolPublications.objects.using(alias).filter(
+                file_media__asset_id=asset_id
+            ):
+                matches[f"school-publication:{publication.pk}"] = (
+                    f"/publications/{publication.slug} — Publication download"
                 )
             for item in GalleryItems.objects.using(alias).filter(
                 media__asset_id=asset_id

@@ -34,9 +34,15 @@ from apps.tenants.capabilities import (
 from apps.tenants.context import tenant_context
 from apps.tenants.databases import register_tenant_database
 from apps.tenants.domains import normalize_hostname, runtime_url
+from apps.tenants.experiences import (
+    public_experience_catalogue,
+    validate_experience,
+    validate_published_experience,
+)
 from apps.tenants.models import TenantDomain, TenantSite
 from apps.tenants.modules import MODULE_CATALOG
 from apps.tenants.site_manifest import build_site_manifest
+from apps.tenants.site_snapshots import create_published_site_snapshot
 from apps.tenants.theme import validate_site_theme
 from apps.users.models import CustomUser
 
@@ -46,6 +52,7 @@ from .hero_validation import hero_source_error
 from .media import (
     MEDIA_PRESETS,
     collect_media_ids,
+    media_public_approval_error,
     media_preset_warnings,
     media_rights_error,
     media_rights_warnings,
@@ -363,6 +370,9 @@ class TenantAdminConfigView(APIView):
                 "admin_theme": tenant.admin_theme,
                 "module_preset": tenant.module_preset,
                 "enabled_modules": tenant.enabled_modules,
+                "experience_catalogue": public_experience_catalogue(),
+                "site_experience": tenant.site_experience,
+                "site_draft_experience": tenant.site_draft_experience,
                 "sidebar_navigation": tenant.sidebar_navigation,
                 "dashboard_widgets": tenant.dashboard_widgets,
                 "public_site_url": (
@@ -480,7 +490,7 @@ class SiteBuilderView(APIView):
 
     def patch(self, request):
         tenant = request.tenant
-        fields = ("site_layout", "site_seo", "site_footer", "site_hero", "site_theme", "site_access")
+        fields = ("site_layout", "site_seo", "site_footer", "site_hero", "site_theme", "site_experience", "site_access")
         changes = {key: request.data[key] for key in fields if key in request.data}
         for key in ("site_layout", "site_seo", "site_footer", "site_hero", "site_theme"):
             if key in changes and not isinstance(changes[key], dict):
@@ -500,6 +510,11 @@ class SiteBuilderView(APIView):
                 changes["site_theme"],
                 tenant.site_draft_theme or tenant.site_theme,
             )
+        if "site_experience" in changes:
+            try:
+                changes["site_experience"] = validate_experience(changes["site_experience"], allow_unshipped=True)
+            except ValueError as exc:
+                raise ValidationError({"site_experience": str(exc)}) from exc
         if "site_access" in changes and changes["site_access"] not in {
             "public", "password_protected", "authenticated", "invite_only"
         }:
@@ -639,30 +654,195 @@ class SiteBuilderView(APIView):
             return Response({"preview_url": f"http{'s' if not settings.DEBUG else ''}://{domain}{':3000' if settings.DEBUG else ''}/?preview={token}"})
         if action != "publish":
             raise ValidationError({"action": "Use preview or publish."})
-        self._validate_hero_for_publish(tenant.site_draft_hero)
-        self._validate_media_references(
-            tenant, tenant.site_draft_layout, tenant.site_draft_hero
-        )
-        for suffix in ("layout", "seo", "footer", "hero", "theme"):
-            setattr(tenant, f"site_{suffix}", getattr(tenant, f"site_draft_{suffix}"))
-        tenant.save(using="default", update_fields=["site_layout", "site_seo", "site_footer", "site_hero", "site_theme", "updated_at"])
+        with transaction.atomic(using="default"):
+            tenant = TenantSite.objects.using("default").select_for_update().get(
+                pk=request.tenant.pk
+            )
+            try:
+                validate_published_experience(
+                    tenant.site_draft_experience, previous=tenant.site_experience
+                )
+            except ValueError as exc:
+                raise ValidationError({"site_experience": str(exc)}) from exc
+            self._validate_hero_for_publish(tenant.site_draft_hero)
+            self._validate_media_references(
+                tenant, tenant.site_draft_layout, tenant.site_draft_hero
+            )
+            for suffix in ("layout", "seo", "footer", "hero", "theme", "experience"):
+                setattr(tenant, f"site_{suffix}", getattr(tenant, f"site_draft_{suffix}"))
+            tenant.save(using="default", update_fields=["site_layout", "site_seo", "site_footer", "site_hero", "site_theme", "site_experience", "updated_at"])
+            create_published_site_snapshot(tenant, request.user)
         return Response(self._payload(tenant))
 
     @staticmethod
-    def _payload(tenant):
-        layout = tenant.site_draft_layout or tenant.site_layout
+    def _configuration_diff(tenant, draft_layout):
+        live_layout = tenant.site_layout if isinstance(tenant.site_layout, dict) else {}
+        draft_layout = draft_layout if isinstance(draft_layout, dict) else {}
+        live_pages = live_layout.get("pages", {})
+        draft_pages = draft_layout.get("pages", {})
+        if not isinstance(live_pages, dict):
+            live_pages = {}
+        if not isinstance(draft_pages, dict):
+            draft_pages = {}
+
+        def effective_routes(layout, pages):
+            authored_routes = {
+                path
+                for path, page in pages.items()
+                if isinstance(path, str)
+                and isinstance(page, dict)
+                and page.get("enabled") is not False
+            }
+            generated_routes = {
+                feature["path"]
+                for feature in public_site_feature_payloads(
+                    tenant, layout, include_unavailable=True
+                )
+                if feature["enabled"]
+            }
+            return authored_routes | generated_routes
+
+        live_routes = effective_routes(live_layout, live_pages)
+        draft_routes = effective_routes(draft_layout, draft_pages)
+        shared_authored_pages = {
+            path
+            for path in live_pages.keys() & draft_pages.keys()
+            if isinstance(live_pages[path], dict) and isinstance(draft_pages[path], dict)
+        }
+        section_mappings = []
+        for path in sorted(shared_authored_pages):
+            live_sections = live_pages[path].get("sections", [])
+            draft_sections = draft_pages[path].get("sections", [])
+            live_by_id = {
+                section.get("id"): section
+                for section in live_sections
+                if isinstance(section, dict) and isinstance(section.get("id"), str)
+            }
+            draft_by_id = {
+                section.get("id"): section
+                for section in draft_sections
+                if isinstance(section, dict) and isinstance(section.get("id"), str)
+            }
+            if live_by_id != draft_by_id:
+                section_mappings.append({
+                    "path": path,
+                    "retained": sorted(live_by_id.keys() & draft_by_id.keys()),
+                    "added": sorted(draft_by_id.keys() - live_by_id.keys()),
+                    "removed": sorted(live_by_id.keys() - draft_by_id.keys()),
+                    "changed": sorted(
+                        section_id
+                        for section_id in live_by_id.keys() & draft_by_id.keys()
+                        if live_by_id[section_id] != draft_by_id[section_id]
+                    ),
+                })
+        fields = (
+            ("site_experience", "experience"),
+            ("site_theme", "theme"),
+            ("site_layout", "page layout"),
+            ("site_seo", "SEO"),
+            ("site_footer", "footer"),
+            ("site_hero", "hero"),
+        )
+        changed_fields = [
+            {"key": key, "label": label}
+            for key, label in fields
+            if getattr(tenant, key)
+            != (
+                draft_layout
+                if key == "site_layout"
+                else getattr(tenant, f"site_draft_{key.removeprefix('site_')}")
+                or getattr(tenant, key)
+            )
+        ]
         return {
+            "changed_fields": changed_fields,
+            "added_routes": sorted(draft_routes - live_routes),
+            "removed_routes": sorted(live_routes - draft_routes),
+            "section_mappings": section_mappings,
+        }
+
+    @staticmethod
+    def _publication_diagnostics(tenant, layout):
+        blockers = []
+
+        def record_error(field, error):
+            detail = getattr(error, "detail", None)
+            if isinstance(detail, dict):
+                for key, value in detail.items():
+                    messages = value if isinstance(value, (list, tuple)) else [value]
+                    blockers.extend(
+                        {"field": str(key), "message": str(message)}
+                        for message in messages
+                    )
+            else:
+                blockers.append({"field": field, "message": str(detail or error)})
+
+        validators = (
+            ("site_experience", lambda: validate_published_experience(
+                tenant.site_draft_experience, previous=tenant.site_experience
+            )),
+            ("site_layout", lambda: SiteBuilderView._validate_layout(layout)),
+            ("site_hero", lambda: SiteBuilderView._validate_hero_for_publish(tenant.site_draft_hero or tenant.site_hero or {})),
+            ("media", lambda: SiteBuilderView._validate_media_references(tenant, layout, tenant.site_draft_hero or tenant.site_hero or {})),
+        )
+        for field, validate in validators:
+            try:
+                validate()
+            except (ValueError, ValidationError) as exc:
+                record_error(field, exc)
+
+        pages = layout.get("pages", {}) if isinstance(layout, dict) else {}
+        page_paths = {
+            path for path, page in pages.items()
+            if isinstance(path, str) and isinstance(page, dict) and page.get("enabled") is not False
+        } if isinstance(pages, dict) else set()
+        features = public_site_feature_payloads(tenant, layout, include_unavailable=True)
+        missing_page_capabilities = [
+            {"path": path, "title": feature["title"], "module": feature["module"]}
+            for feature in features
+            for path in sorted({feature["configuredPath"], feature["path"]} & page_paths)
+            if not feature["available"]
+        ]
+        return {
+            "ready": not blockers,
+            "blockers": blockers,
+            "configured_routes_without_capabilities": missing_page_capabilities,
+            "feature_inventory": [
+                {
+                    "path": feature["path"],
+                    "title": feature["title"],
+                    "module": feature["module"],
+                    "module_enabled": feature["moduleEnabled"],
+                    "available": feature["available"],
+                }
+                for feature in features
+            ],
+        }
+
+    @staticmethod
+    def _payload(tenant):
+        layout = tenant.site_draft_layout or tenant.site_layout or {}
+        if not isinstance(layout, dict):
+            layout = {}
+        configuration_diff = SiteBuilderView._configuration_diff(tenant, layout)
+        publication_diagnostics = SiteBuilderView._publication_diagnostics(tenant, layout)
+        return {
+            "site": {"name": tenant.name, "tenant_key": tenant.tenant_key},
             "site_layout": layout,
             "site_seo": tenant.site_draft_seo or tenant.site_seo,
             "site_footer": tenant.site_draft_footer or tenant.site_footer,
             "site_hero": tenant.site_draft_hero or tenant.site_hero,
             "site_theme": tenant.site_draft_theme or tenant.site_theme or tenant.admin_theme,
+            "site_experience": tenant.site_draft_experience or tenant.site_experience,
+            "experience_catalogue": public_experience_catalogue(),
             "site_access": tenant.site_access,
             "has_site_password": bool(tenant.site_password_hash),
             "manifest_version": tenant.site_manifest_version,
             "site_features": public_site_feature_payloads(
                 tenant, layout, include_unavailable=True
             ),
+            "site_configuration_diff": configuration_diff,
+            "site_publish_diagnostics": publication_diagnostics,
             "domains": [
                 {"id": domain.id, "hostname": domain.hostname, "kind": domain.kind, "is_primary": domain.is_primary, "is_verified": domain.is_verified, "required_dns": ({"type": "CNAME", "name": domain.hostname, "value": settings.SHARED_CONSUMER_CNAME_TARGET} if domain.kind == TenantDomain.CUSTOM and settings.SHARED_CONSUMER_CNAME_TARGET else None)}
                 for domain in tenant.domains.all()
@@ -757,6 +937,7 @@ class SiteMediaPlacementView(APIView):
                     "section_type": item["section_type"],
                     "label": item["label"],
                     "detail": item["detail"],
+                    "slot_name": item["path"][1] if item["root"] == "hero" and len(item["path"]) == 2 and item["path"][0] == "media_slots" else "",
                     "preset": item["preset"],
                     "media_id": media_id,
                     "asset": assets.get(media_id),
@@ -982,6 +1163,7 @@ class SiteMediaPlacementView(APIView):
                 using="default",
                 update_fields=["site_layout", "site_hero", "updated_at"],
             )
+            create_published_site_snapshot(tenant, request.user)
         return Response(self._payload(tenant))
 
 
@@ -1023,33 +1205,37 @@ class ReactRendererView(SiteBuilderView):
             return Response({"preview_url": f"http{'s' if not settings.DEBUG else ''}://{domain}{':3000' if settings.DEBUG else ''}/?preview={token}"})
         if action != "publish":
             raise ValidationError({"action": "Use preview or publish."})
-        tenant = request.tenant
-        hero = tenant.site_draft_hero
-        self._validate_hero_for_publish(hero)
-        self._validate_media_references(tenant, tenant.site_layout, hero)
-        if hero.get("mode") != "custom" or not hero.get("source", "").strip():
-            raise ValidationError({"site_hero": "Save React source before publishing."})
-        # Only publish React code; leave unrelated drafts and published data alone.
-        layout = copy.deepcopy(tenant.site_layout or {})
-        if not isinstance(layout, dict):
-            raise ValidationError({"site_layout": "Published layout must be an object."})
-        self._validate_layout(layout)
-        pages = layout.setdefault("pages", {})
-        home = pages.setdefault("/", {})
-        sections = home.setdefault("sections", [])
-        existing = next((item for item in sections if item.get("type") in {"hero", "custom_hero"}), None)
-        if existing is not None:
-            existing["type"] = "custom_hero"
-        else:
-            section_id = "developer-react"
-            existing_ids = {item["id"] for item in sections}
-            while section_id in existing_ids:
-                section_id += "-react"
-            sections.insert(0, {"id": section_id, "type": "custom_hero"})
-        self._validate_layout(layout)
-        tenant.site_hero = hero
-        tenant.site_layout = layout
-        tenant.save(using="default", update_fields=["site_hero", "site_layout", "updated_at"])
+        with transaction.atomic(using="default"):
+            tenant = TenantSite.objects.using("default").select_for_update().get(
+                pk=request.tenant.pk
+            )
+            hero = tenant.site_draft_hero
+            self._validate_hero_for_publish(hero)
+            self._validate_media_references(tenant, tenant.site_layout, hero)
+            if hero.get("mode") != "custom" or not hero.get("source", "").strip():
+                raise ValidationError({"site_hero": "Save React source before publishing."})
+            # Only publish React code; leave unrelated drafts and published data alone.
+            layout = copy.deepcopy(tenant.site_layout or {})
+            if not isinstance(layout, dict):
+                raise ValidationError({"site_layout": "Published layout must be an object."})
+            self._validate_layout(layout)
+            pages = layout.setdefault("pages", {})
+            home = pages.setdefault("/", {})
+            sections = home.setdefault("sections", [])
+            existing = next((item for item in sections if item.get("type") in {"hero", "custom_hero"}), None)
+            if existing is not None:
+                existing["type"] = "custom_hero"
+            else:
+                section_id = "developer-react"
+                existing_ids = {item["id"] for item in sections}
+                while section_id in existing_ids:
+                    section_id += "-react"
+                sections.insert(0, {"id": section_id, "type": "custom_hero"})
+            self._validate_layout(layout)
+            tenant.site_hero = hero
+            tenant.site_layout = layout
+            tenant.save(using="default", update_fields=["site_hero", "site_layout", "updated_at"])
+            create_published_site_snapshot(tenant, request.user)
         return Response(self._payload(tenant))
 
 
@@ -1094,6 +1280,7 @@ class TenantCapabilitiesView(APIView):
                     "name": tenant.name,
                     "module_preset": tenant.module_preset,
                     "enabled_modules": tenant.enabled_modules,
+                    "experience": tenant.site_experience,
                 },
                 "admin": {
                     "url": tenant.admin_url,
@@ -1221,6 +1408,46 @@ class TenantRolePolicyView(APIView):
         return Response(self._payload(request))
 
 
+def validate_resource_publish_media(module_key, resource_type, record):
+    """Workflow actions must enforce the same rights gate as editor saves."""
+    if (module_key, resource_type) == ("blog", "notices"):
+        if not record.title.strip() or not record.body.strip():
+            raise ValidationError({"body": "A public notice needs a title and notice text."})
+        if record.expires_at and record.expires_at < timezone.localdate():
+            raise ValidationError({"expires_at": "An expired notice cannot be published."})
+        for media in record.attachments.all():
+            if error := media_public_approval_error(
+                media, allowed_kinds={"document", "image"}
+            ):
+                raise ValidationError({"attachment_media_ids": error})
+        return
+    if (module_key, resource_type) == ("document_management", "publications"):
+        if not record.title.strip():
+            raise ValidationError({"title": "A public publication needs a title."})
+        if record.expires_at and record.expires_at < timezone.localdate():
+            raise ValidationError({"expires_at": "An expired publication cannot be published."})
+        media = record.file_media
+        if error := media_public_approval_error(media, allowed_kinds={"document"}):
+            raise ValidationError({"file_media_id": error})
+        return
+    media_field = {
+        ("team_management", "team-members"): "photo_media",
+        ("service_catalog", "services"): "media",
+        ("admissions", "programs"): "featured_media",
+    }.get((module_key, resource_type))
+    if not media_field:
+        return
+    media = getattr(record, media_field, None)
+    if not media:
+        return
+    if media.status != MediaBlock.STATUS_ACTIVE:
+        raise ValidationError({media_field: "Choose an active image asset before publishing."})
+    if not isinstance(media.metadata, dict) or media.metadata.get("kind") != "image":
+        raise ValidationError({media_field: "Choose an image asset before publishing."})
+    if error := media_rights_error(media):
+        raise ValidationError({media_field: error})
+
+
 class AdminResourceActionView(APIView):
     """Apply a resource-specific workflow transition for a tenant record."""
 
@@ -1244,6 +1471,7 @@ class AdminResourceActionView(APIView):
         )
         workflow_target = None
         if action == "publish":
+            validate_resource_publish_media(module_key, resource_type, instance)
             instance.status = model.STATUS_PUBLISHED
             if hasattr(instance, "visibility"):
                 instance.visibility = model.VISIBILITY_PUBLIC
@@ -1314,6 +1542,10 @@ class AdminResourceBulkView(APIView):
                 delete_record_context(resource_path, record.slug)
             model.objects.filter(slug__in=slugs).delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
+
+        if action == "publish":
+            for record in records:
+                validate_resource_publish_media(module_key, resource_type, record)
 
         for record in records:
             workflow_target = None

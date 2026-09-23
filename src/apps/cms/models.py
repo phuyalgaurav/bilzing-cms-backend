@@ -99,6 +99,10 @@ class Post(PublishableTenantModel):
         related_name="featured_posts",
     )
     tags = models.JSONField(default=list, blank=True)
+    notice_category = models.CharField(max_length=64, blank=True)
+    notice_locale = models.CharField(max_length=12, default="en", blank=True)
+    notice_pinned = models.BooleanField(default=False)
+    notice_expires_at = models.DateField(null=True, blank=True)
 
     def __str__(self):
         return self.title

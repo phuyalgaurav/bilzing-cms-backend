@@ -1,7 +1,10 @@
+import hashlib
+import json
 from pathlib import Path
 from uuid import uuid4
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
 from django.utils.text import get_valid_filename, slugify
@@ -9,6 +12,7 @@ from django.utils.text import get_valid_filename, slugify
 from apps.base.models import TimeAuditModel
 
 from .domains import normalize_hostname, runtime_url
+from .experiences import default_experience, validate_experience, validate_published_experience
 from .modules import PRESETS, default_enabled_modules, resolve_modules
 from .presentation import (
     default_dashboard_widgets,
@@ -18,6 +22,17 @@ from .presentation import (
 )
 from .theme import ADMIN_THEME_HELP_TEXT, default_admin_theme, normalized_admin_theme
 from .storage import TenantBrandingStorage
+
+
+def site_snapshot_checksum(configuration):
+    """Hash a JSON configuration deterministically for history verification."""
+    encoded = json.dumps(
+        configuration,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 tenant_key_validator = RegexValidator(
     regex=r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
@@ -124,6 +139,16 @@ class TenantSite(TimeAuditModel):
     site_draft_footer = models.JSONField(blank=True, default=dict)
     site_draft_hero = models.JSONField(blank=True, default=dict)
     site_draft_theme = models.JSONField(blank=True, default=dict)
+    site_experience = models.JSONField(
+        blank=True,
+        default=default_experience,
+        help_text="Published public experience identity and settings.",
+    )
+    site_draft_experience = models.JSONField(
+        blank=True,
+        default=default_experience,
+        help_text="Draft public experience identity and settings.",
+    )
     site_password_hash = models.CharField(max_length=255, blank=True)
     site_access_version = models.PositiveIntegerField(default=1, editable=False)
     site_access = models.CharField(
@@ -170,6 +195,22 @@ class TenantSite(TimeAuditModel):
         selection = resolve_modules(self.module_preset, self.enabled_modules)
         self.enabled_modules = list(selection.enabled_modules)
         self.admin_theme = normalized_admin_theme(self.admin_theme)
+        previous_experience = None
+        if self.pk:
+            previous_experience = (
+                type(self).objects.using(using)
+                .filter(pk=self.pk)
+                .values_list("site_experience", flat=True)
+                .first()
+            )
+        self.site_experience = validate_published_experience(
+            self.site_experience, previous=previous_experience
+        )
+        # Platform developers may prepare and preview an unreleased experience,
+        # but the published selection must always remain selectable.
+        self.site_draft_experience = validate_experience(
+            self.site_draft_experience, allow_unshipped=True
+        )
         self.sidebar_navigation = normalized_sidebar_navigation(
             self.sidebar_navigation, self.enabled_modules
         )
@@ -205,6 +246,50 @@ class TenantSite(TimeAuditModel):
 
     def __str__(self):
         return f"{self.name} ({self.tenant_key})"
+
+
+class TenantSiteSnapshot(models.Model):
+    """Immutable public-site configuration captured after each publish."""
+
+    tenant = models.ForeignKey(
+        TenantSite, on_delete=models.CASCADE, related_name="site_snapshots"
+    )
+    schema_version = models.PositiveSmallIntegerField(default=1)
+    content_revision = models.PositiveIntegerField()
+    configuration = models.JSONField()
+    checksum = models.CharField(max_length=64, editable=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="published_site_snapshots",
+        null=True,
+        blank=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-content_revision",)
+        constraints = (
+            models.UniqueConstraint(
+                fields=("tenant", "content_revision"),
+                name="tenant_snapshot_revision_uniq",
+            ),
+        )
+
+    def save(self, *args, **kwargs):
+        using = kwargs.get("using") or self._state.db or "default"
+        if self.pk and type(self).objects.using(using).filter(pk=self.pk).exists():
+            raise ValidationError("Published site snapshots are immutable.")
+        if not isinstance(self.configuration, dict):
+            raise ValidationError("A site snapshot configuration must be a JSON object.")
+        try:
+            self.checksum = site_snapshot_checksum(self.configuration)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("A site snapshot configuration must be JSON serializable.") from exc
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Published site snapshots cannot be deleted directly.")
 
 
 class DeploymentLog(TimeAuditModel):

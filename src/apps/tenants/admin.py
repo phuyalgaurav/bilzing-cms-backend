@@ -22,6 +22,7 @@ from .databases import register_tenant_database, tenant_database_path
 from .domains import runtime_url
 from .middleware import ADMIN_TENANT_SESSION_KEY
 from .models import DeploymentLog, TenantDomain, TenantSite
+from .experiences import validate_experience, validate_published_experience
 from .modules import BASE_MODULES, MODULE_CATALOG, PRESETS, resolve_modules
 from .presentation import (
     DASHBOARD_WIDGET_CHOICES,
@@ -99,6 +100,18 @@ User = get_user_model()
 
 
 class TenantSiteAdminForm(forms.ModelForm):
+    site_experience = forms.JSONField(
+        required=False,
+        label="Published site experience",
+        widget=JSONEditorWidget(height="180px"),
+        help_text='Example: {"id":"legacy","version":1,"variant":"default","settings":{}}.',
+    )
+    site_draft_experience = forms.JSONField(
+        required=False,
+        label="Draft site experience",
+        widget=JSONEditorWidget(height="180px"),
+        help_text="Draft changes stay private until the publish workflow is used.",
+    )
     domain = forms.CharField(
         required=False,
         label="Custom public domain (optional)",
@@ -330,6 +343,17 @@ class TenantSiteAdminForm(forms.ModelForm):
             ).enabled_modules
         )
 
+    def clean_site_experience(self):
+        previous = self.instance.site_experience if self.instance and self.instance.pk else None
+        return validate_published_experience(
+            self.cleaned_data.get("site_experience"), previous=previous
+        )
+
+    def clean_site_draft_experience(self):
+        return validate_experience(
+            self.cleaned_data.get("site_draft_experience"), allow_unshipped=True
+        )
+
     def clean_domain(self):
         from .domains import normalize_hostname
 
@@ -444,10 +468,10 @@ class TenantSiteAdminForm(forms.ModelForm):
         # These form-specific assets are intentionally versioned. Production static files
         # are cached aggressively, so a new visual control must not reuse an old URL.
         css: ClassVar = {
-            "all": ("/static/tenants/admin/tenant_control.css?v=20260905-humane1",)
+            "all": ("/static/tenants/admin/tenant_control.css?v=20260921-selector2",)
         }
         js: ClassVar = (
-            "/static/tenants/admin/tenant_modules.js?v=20260905-humane1",
+            "/static/tenants/admin/tenant_modules.js?v=20260921-selector2",
             "/static/tenants/admin/tenant_control.js?v=20260813-theme-runtime",
         )
 
@@ -540,8 +564,8 @@ class TenantSiteAdmin(admin.ModelAdmin):
         (
             "2. Choose what this tenant needs",
             {
-                "fields": ("module_preset", "enabled_modules"),
-                "description": "Pick a familiar starting point. Bilzing shows the essentials and recommended features in plain language before anything is provisioned.",
+                "fields": ("module_preset", "enabled_modules", "site_experience", "site_draft_experience"),
+                "description": "Pick the CMS capabilities separately from the public site experience. Existing sites remain on Legacy until a reviewed experience is selected.",
             },
         ),
         (

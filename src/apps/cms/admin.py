@@ -228,6 +228,9 @@ class SupportResourceAdmin(TenantScopedAdmin):
 
 
 for _resource_model in RESOURCE_MODELS.values():
+    # Core publishable models have dedicated admin classes below.
+    if _resource_model is Post:
+        continue
     admin.site.register(_resource_model, ConcreteResourceAdmin)
 for _support_model in SUPPORT_MODELS:
     admin.site.register(_support_model, SupportResourceAdmin)
